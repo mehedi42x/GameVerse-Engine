@@ -267,6 +267,7 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
     return false;
   };
 
+  crash::breadcrumb("renderer attach: instance/device");
   // ---- instance + device (kept across attach/detach) ----------------
   if (im.physical == VK_NULL_HANDLE) {
     if (im.instance != VK_NULL_HANDLE) {
@@ -329,7 +330,8 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
                                                families.data());
       int graphics = -1;
       for (std::uint32_t i = 0; i < q_count; ++i)
-        if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+        if (families[i].queueCount > 0 &&
+            (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
           graphics = int(i);
           break;
         }
@@ -364,6 +366,7 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
     im.present_family = best_graphics;  // refined after surface creation
   }
 
+  crash::breadcrumb("renderer attach: surface");
   // ---- surface -------------------------------------------------------
   if (im.surface == VK_NULL_HANDLE) {
     VkAndroidSurfaceCreateInfoKHR surface_info{};
@@ -377,6 +380,7 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
                       resultName(r));
   }
 
+  crash::breadcrumb("renderer attach: logical device");
   // ---- logical device (needs present-family knowledge) ---------------
   if (im.device == VK_NULL_HANDLE) {
     std::uint32_t q_count = 0;
@@ -449,9 +453,13 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
   // Implemented as a lambda capturing this/im/error so drawFrame can
   // reuse it through recreateSwapchain() below via a member flag --
   // see the note there. For attach, run it once directly.
+  crash::breadcrumb("renderer attach: swapchain");
   if (!createSwapchain(error)) return fail(State::Error, error);
+  crash::breadcrumb("renderer attach: pipeline");
   if (!createPipeline(error)) return fail(State::Error, error);
+  crash::breadcrumb("renderer attach: buffers");
   if (!createBuffers(error)) return fail(State::Error, error);
+  crash::breadcrumb("renderer attach: frame sync");
   if (!createFrameSync(error)) return fail(State::Error, error);
 
   state_ = State::Ready;
@@ -601,6 +609,10 @@ bool VulkanRenderer::createSwapchain(std::string& error) {
   std::uint32_t mode_count = 0;
   vkGetPhysicalDeviceSurfacePresentModesKHR(im.physical, im.surface,
                                             &mode_count, nullptr);
+  if (mode_count == 0) {
+    error = "surface reports no present modes";
+    return false;
+  }
   std::vector<VkPresentModeKHR> modes(mode_count);
   vkGetPhysicalDeviceSurfacePresentModesKHR(im.physical, im.surface,
                                             &mode_count, modes.data());
@@ -708,6 +720,10 @@ bool VulkanRenderer::createSwapchain(std::string& error) {
   swap_info.imageColorSpace = chosen.colorSpace;
   swap_info.imageExtent = extent;
   swap_info.imageArrayLayers = 1;
+  if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+    error = "surface does not support color attachment usage";
+    return false;
+  }
   swap_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
   std::uint32_t families[] = {im.graphics_family, im.present_family};
   if (im.graphics_family != im.present_family) {
@@ -725,7 +741,10 @@ bool VulkanRenderer::createSwapchain(std::string& error) {
           ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
       : (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
           ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
-          : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+      : (caps.supportedCompositeAlpha &
+         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
+          ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+      : VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
   swap_info.presentMode = present_mode;
   swap_info.clipped = VK_TRUE;
   swap_info.oldSwapchain = VK_NULL_HANDLE;  // old one destroyed above
