@@ -687,6 +687,17 @@ bool VulkanRenderer::createSwapchain(std::string& error) {
       present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
 
   VkExtent2D extent = caps.currentExtent;
+  // Landscape gameplay: Android reports native portrait extent +
+  // ROTATE_90 currentTransform. Using that without rotating the
+  // projection renders the game portrait inside landscape. Prefer
+  // IDENTITY preTransform with the landscape window size; the
+  // compositor performs rotation.
+  const bool identity_supported =
+      (caps.supportedTransforms &
+       VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0;
+  if (identity_supported && im.requested_width > im.requested_height) {
+    extent.width = UINT32_MAX;
+  }
   if (extent.width == UINT32_MAX) {  // surface size decided by us
     auto clamp_dim = [](int v, std::uint32_t lo, std::uint32_t hi) {
       std::uint32_t u = v > 0 ? std::uint32_t(v) : lo;
@@ -798,7 +809,9 @@ bool VulkanRenderer::createSwapchain(std::string& error) {
   } else {
     swap_info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
   }
-  swap_info.preTransform = caps.currentTransform;
+  swap_info.preTransform = identity_supported
+                               ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                               : caps.currentTransform;
   // compositeAlpha must be a bit the surface actually supports;
   // hardcoding OPAQUE is invalid on surfaces without it.
   swap_info.compositeAlpha =
