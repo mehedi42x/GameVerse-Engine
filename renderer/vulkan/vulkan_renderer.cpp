@@ -1020,8 +1020,8 @@ bool VulkanRenderer::createPipeline(std::string& error) {
   // pScissors are still pointed at real values: the spec says they
   // are ignored when dynamic, yet some Mali drivers dereference
   // them during pipeline creation and SIGSEGV on nullptr.
-  VkViewport pipeline_viewport{0.f, 0.f, float(im.extent.width),
-                               float(im.extent.height), 0.f, 1.f};
+  VkViewport pipeline_viewport{0.f, 0.f, float(im.extent.width ? im.extent.width : 1),
+                               float(im.extent.height ? im.extent.height : 1), 0.f, 1.f};
   VkRect2D pipeline_scissor{{0, 0}, im.extent};
   VkPipelineViewportStateCreateInfo viewport_state{};
   viewport_state.sType =
@@ -1101,6 +1101,13 @@ bool VulkanRenderer::createPipeline(std::string& error) {
   pipeline_info.layout = im.pipeline_layout;
   pipeline_info.renderPass = im.render_pass;
   pipeline_info.subpass = 0;
+  // CRITICAL: zero-init leaves basePipelineIndex = 0, but without
+  // VK_PIPELINE_CREATE_DERIVATIVE_BIT the spec requires -1
+  // (VUID-VkGraphicsPipelineCreateInfo-basePipelineIndex-00725).
+  // Strict Mali drivers dereference base index 0 and SIGSEGV inside
+  // vkCreateGraphicsPipelines (M12, scene pipeline crash).
+  pipeline_info.basePipelineHandle = VK_NULL_HANDLE;
+  pipeline_info.basePipelineIndex = -1;
   crash::breadcrumb("createPipeline: vkCreateGraphicsPipelines");
   r = vkCreateGraphicsPipelines(im.device, VK_NULL_HANDLE, 1,
                                 &pipeline_info, nullptr, &im.pipeline);
@@ -1716,8 +1723,8 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     // Non-null viewport/scissor even though dynamic (see
     // createPipeline: some Mali drivers dereference them).
-    VkViewport pipeline_viewport{0.f, 0.f, float(im.extent.width),
-                                 float(im.extent.height), 0.f, 1.f};
+    VkViewport pipeline_viewport{0.f, 0.f, float(im.extent.width ? im.extent.width : 1),
+                                 float(im.extent.height ? im.extent.height : 1), 0.f, 1.f};
     VkRect2D pipeline_scissor{{0, 0}, im.extent};
     VkPipelineViewportStateCreateInfo viewport_state{};
     viewport_state.sType =
@@ -1745,6 +1752,13 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     depth_state.depthWriteEnable = VK_TRUE;
     depth_state.depthCompareOp = VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState blend_attachment{};
+    blend_attachment.blendEnable = VK_FALSE;
+    blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+    blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
     blend_attachment.colorWriteMask =
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -1773,6 +1787,10 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     info.layout = layout;
     info.renderPass = im.render_pass;
     info.subpass = 0;
+    // See createPipeline: basePipelineIndex must be -1 when not a
+    // derivative pipeline; zero-init 0 crashes strict Mali drivers.
+    info.basePipelineHandle = VK_NULL_HANDLE;
+    info.basePipelineIndex = -1;
     crash::breadcrumb("createSceneResources: vkCreateGraphicsPipelines");
     VkResult r = vkCreateGraphicsPipelines(im.device, VK_NULL_HANDLE, 1,
                                            &info, nullptr, &out);
