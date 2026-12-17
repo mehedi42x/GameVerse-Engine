@@ -11,6 +11,15 @@ option(GV_ENGINE_SANDBOX   "Sandbox + WASM validation/interpreter headers" ON)
 option(GV_ENGINE_VISUAL    "Visual scripting IR headers" ON)
 option(GV_ENGINE_VULKAN    "Vulkan renderer (Android/NDK; host builds use stub)" OFF)
 option(GV_ENGINE_ANDROID   "Android platform layer (JNI + AAudio), needs NDK" OFF)
+if(ANDROID)
+  set(GV_DESKTOP_DEFAULT OFF)
+else()
+  set(GV_DESKTOP_DEFAULT ON)
+endif()
+option(GV_ENGINE_DESKTOP   "Desktop platform layer (window/input/audio/Vulkan surface)" ${GV_DESKTOP_DEFAULT})
+option(GV_DESKTOP_X11      "Desktop X11 window backend (Linux, auto-off if X11 missing)" ON)
+option(GV_DESKTOP_ALSA     "Desktop ALSA audio backend via dlopen (Linux)" ON)
+option(GV_DESKTOP_EXAMPLE  "Build desktop host example executable" ON)
 option(GV_ENGINE_TESTS     "Build tests" ON)
 option(GV_ENGINE_EXAMPLES  "Build examples" ON)
 option(GV_SANITIZERS       "ASan+UBSan (dev/test)" OFF)
@@ -78,6 +87,49 @@ if(GV_ENGINE_ANDROID)
   endif()
 endif()
 
+if(GV_ENGINE_DESKTOP)
+  if(ANDROID)
+    message(FATAL_ERROR "GV_ENGINE_DESKTOP is for desktop hosts; use GV_ENGINE_ANDROID on Android")
+  endif()
+  add_library(gv_platform_desktop
+      platform/desktop/src/window_desktop.cpp
+      platform/desktop/src/vulkan_surface.cpp
+      platform/desktop/src/audio_desktop.cpp
+      platform/desktop/src/host.cpp)
+  add_library(gv::platform::desktop ALIAS gv_platform_desktop)
+  target_include_directories(gv_platform_desktop PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/runtime/include>
+    $<INSTALL_INTERFACE:include>)
+  target_compile_features(gv_platform_desktop PUBLIC cxx_std_20)
+  set_target_properties(gv_platform_desktop PROPERTIES
+      GV_MODULE_NAME "platform-desktop" GV_MODULE_VERSION "${PROJECT_VERSION}"
+      EXPORT_NAME "platform::desktop")
+  if(GV_ENGINE_RUNTIME)
+    target_link_libraries(gv_platform_desktop PUBLIC
+        gv_runtime_input gv_runtime_audio)
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(gv_platform_desktop PUBLIC dl pthread)
+    if(GV_DESKTOP_ALSA)
+      target_compile_definitions(gv_platform_desktop PRIVATE GV_DESKTOP_ALSA=1)
+    endif()
+    if(GV_DESKTOP_X11)
+      find_package(X11)
+      if(X11_FOUND)
+        target_compile_definitions(gv_platform_desktop PRIVATE GV_DESKTOP_X11=1)
+        target_link_libraries(gv_platform_desktop PUBLIC X11::X11)
+      else()
+        message(WARNING "X11 not found: desktop window backend disabled (headless null window still works)")
+      endif()
+    endif()
+  endif()
+  if(GV_DESKTOP_EXAMPLE AND GV_ENGINE_EXAMPLES)
+    add_executable(gv_desktop_host platform/desktop/examples/desktop_host.cpp)
+    target_link_libraries(gv_desktop_host gv_platform_desktop)
+  endif()
+endif()
+
 if(GV_ENGINE_EXAMPLES AND GV_ENGINE_CORE)
   add_library(gv_sdk_host examples/host_stub.cpp)
   target_include_directories(gv_sdk_host PUBLIC sdk/include)
@@ -96,6 +148,11 @@ if(GV_ENGINE_TESTS AND GV_ENGINE_CORE)
   target_include_directories(gv_vulkan_host_test PRIVATE
       renderer/vulkan platform/android/cpp)
   add_test(NAME gv_vulkan_host_test COMMAND gv_vulkan_host_test)
+  if(GV_ENGINE_DESKTOP)
+    add_executable(gv_desktop_test platform/desktop/tests/desktop_test.cpp)
+    target_link_libraries(gv_desktop_test gv_platform_desktop)
+    add_test(NAME gv_desktop_test COMMAND gv_desktop_test)
+  endif()
 endif()
 
 if(GV_FUZZ AND GV_ENGINE_CORE)
@@ -114,6 +171,9 @@ set(GV_INSTALL_TARGETS "")
 if(GV_ENGINE_CORE)
   list(APPEND GV_INSTALL_TARGETS gv_engine)
 endif()
+if(GV_ENGINE_DESKTOP)
+  list(APPEND GV_INSTALL_TARGETS gv_platform_desktop)
+endif()
 if(GV_ENGINE_RUNTIME)
   list(APPEND GV_INSTALL_TARGETS gv_runtime gv_runtime_core gv_runtime_memory
        gv_runtime_sandbox gv_runtime_package gv_runtime_physics gv_runtime_audio
@@ -125,7 +185,7 @@ if(GV_INSTALL_TARGETS)
           ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
           LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
   install(DIRECTORY engine/include/ sdk/include/ sandbox/include/ visual/include/
-          runtime/include/
+          runtime/include/ platform/desktop/include/
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(EXPORT GameVerseEngineTargets
           NAMESPACE gv::

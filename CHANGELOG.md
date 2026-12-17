@@ -2,6 +2,16 @@
 
 Per-module entries; tag `<module>/v<version>` (see docs/VERSIONING.md).
 
+## Unreleased
+- platform-desktop/v0.1.0 — Desktop host alongside Android: window
+  abstraction (real X11 backend, headless null window, honest
+  Win32/Cocoa Unavailable stubs), keyboard/mouse -> runtime input,
+  ALSA audio backend via dlopen with Null fallback, Vulkan surface
+  extensions/creation path, `DesktopHost` frame loop, example
+  executable, CMake options (`GV_ENGINE_DESKTOP`/`GV_DESKTOP_X11`/
+  `GV_DESKTOP_ALSA`/`GV_DESKTOP_EXAMPLE`), CI matrix
+  (Ubuntu+Xvfb / Windows / macOS).
+
 ## v0.1.0 — 2026-12-17 (initial extraction)
 - engine-core/v0.1.0 — ECS, scene, systems, isolation, glTF, GPU
   skinning, `.gvpkg` reader, cloud download policy, `gv/version.hpp`.

@@ -20,6 +20,7 @@ fighting, shooting, racing, farming, parkour, RPG, puzzle…
 | Visual IR | `visual/` | `GV_ENGINE_VISUAL` | Visual-scripting intermediate representation |
 | Vulkan renderer | `renderer/vulkan/` | `GV_ENGINE_VULKAN` | Vulkan 1.0 2D/3D renderer, SPIR-V shaders, honest CPU fallback |
 | Android platform | `platform/android/` | `GV_ENGINE_ANDROID` | Kotlin/JNI bridge (`com.gameverse.engine`), AAudio backend, touch/gamepad input |
+| Desktop platform | `platform/desktop/` | `GV_ENGINE_DESKTOP` | Window (X11; Win32/Cocoa stubs, headless null), keyboard/mouse input, ALSA audio, Vulkan surface path |
 
 ## Build (desktop / CI)
 
@@ -28,6 +29,10 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+Desktop host example: `./build/gv_desktop_host` (real window) or
+`--headless --frames=60` (CI/tools). Desktop options:
+`GV_DESKTOP_X11`, `GV_DESKTOP_ALSA`, `GV_DESKTOP_EXAMPLE`.
 
 ## Build (Android, NDK)
 
