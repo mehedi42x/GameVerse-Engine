@@ -89,6 +89,56 @@ bool hasExtension(const std::vector<VkExtensionProperties>& available,
   return false;
 }
 
+// Pre-flight device-limit guard for pipeline creation. Handing a
+// driver a push-constant block / vertex layout / descriptor layout
+// beyond its advertised limits is undefined behaviour -- on strict
+// Mali drivers that has meant SIGSEGV inside
+// vkCreateGraphicsPipelines instead of a VkResult error. Check the
+// advertised limits first and fail cleanly (CPU fallback) instead.
+bool pipelineLimitsOk(VkPhysicalDevice physical,
+                      std::uint32_t push_bytes,
+                      std::uint32_t attr_count, std::uint32_t stride,
+                      bool descriptors, std::string& error) {
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(physical, &props);
+  const VkPhysicalDeviceLimits& lim = props.limits;
+  auto too_big = [&](const char* what, std::uint32_t want,
+                     std::uint32_t have) {
+    error = std::string(what) + " " + std::to_string(want) +
+            " exceeds device limit " + std::to_string(have);
+    return false;
+  };
+  if (push_bytes > lim.maxPushConstantsSize)
+    return too_big("push constants", push_bytes,
+                   lim.maxPushConstantsSize);
+  if (attr_count > lim.maxVertexInputAttributes)
+    return too_big("vertex attributes", attr_count,
+                   lim.maxVertexInputAttributes);
+  if (stride > lim.maxVertexInputBindingStride)
+    return too_big("vertex stride", stride,
+                   lim.maxVertexInputBindingStride);
+  if (lim.maxVertexInputBindings < 1)
+    return too_big("vertex bindings", 1, lim.maxVertexInputBindings);
+  if (lim.maxViewports < 1)
+    return too_big("viewports", 1, lim.maxViewports);
+  if (descriptors) {
+    if (lim.maxBoundDescriptorSets < 1)
+      return too_big("bound descriptor sets", 1,
+                     lim.maxBoundDescriptorSets);
+    if (lim.maxPerStageDescriptorSampledImages < 1)
+      return too_big("sampled images per stage", 1,
+                     lim.maxPerStageDescriptorSampledImages);
+    if (lim.maxPerStageDescriptorUniformBuffers < 1)
+      return too_big("uniform buffers per stage", 1,
+                     lim.maxPerStageDescriptorUniformBuffers);
+    // Bones UBO is 64 x mat4 = 4096 bytes.
+    if (4096u > lim.maxUniformBufferRange)
+      return too_big("bones uniform buffer", 4096u,
+                     lim.maxUniformBufferRange);
+  }
+  return true;
+}
+
 }  // namespace
 
 struct SceneGpuState;  // defined with the scene path below
@@ -455,10 +505,13 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
   // see the note there. For attach, run it once directly.
   crash::breadcrumb("renderer attach: swapchain");
   if (!createSwapchain(error)) return fail(State::Error, error);
-  crash::breadcrumb("renderer attach: pipeline");
-  if (!createPipeline(error)) return fail(State::Error, error);
-  crash::breadcrumb("renderer attach: buffers");
-  if (!createBuffers(error)) return fail(State::Error, error);
+  // NOTE: the MVP pipeline/buffers are deliberately NOT created here.
+  // The game scene path never uses them, yet creating them in attach
+  // meant a driver crash in vkCreateGraphicsPipelines (Mehedi, M12 /
+  // Mali: SIGSEGV at "renderer attach: pipeline") killed the game
+  // before the scene pipeline was even attempted. drawFrame()
+  // creates them lazily, only for the no-package MVP path, and a
+  // failure there falls back to the CPU frame instead of crashing.
   crash::breadcrumb("renderer attach: frame sync");
   if (!createFrameSync(error)) return fail(State::Error, error);
 
@@ -486,6 +539,18 @@ void VulkanRenderer::detach() {
     im.window = nullptr;
   }
   if (state_ == State::Ready) state_ = State::Uninitialized;
+}
+
+void VulkanRenderer::enterCpuFallback(const std::string& reason) {
+  // Pipeline/resource creation failed in a way retrying will not fix
+  // (driver rejected our shaders/layout). Release the swapchain and
+  // surface so the Kotlin CPU fallback can lockCanvas() without
+  // fighting the Vulkan consumer, and report Unavailable so the
+  // frame loop draws that fallback instead of an error panel.
+  GV_LOGE("entering CPU fallback: %s", reason.c_str());
+  detach();
+  state_ = State::Unavailable;
+  status_detail_ = reason;
 }
 
 void VulkanRenderer::resize(int width, int height) {
@@ -887,6 +952,14 @@ bool VulkanRenderer::createSwapchain(std::string& error) {
 bool VulkanRenderer::createPipeline(std::string& error) {
   Impl& im = *impl_;
   if (im.pipeline != VK_NULL_HANDLE) return true;
+  if (im.device == VK_NULL_HANDLE || im.render_pass == VK_NULL_HANDLE) {
+    error = "pipeline needs device + render pass";
+    return false;
+  }
+  if (!pipelineLimitsOk(im.physical, sizeof(PushConstants), 2,
+                        sizeof(Vertex), false, error))
+    return false;
+  crash::breadcrumb("createPipeline: shader modules");
 
   auto make_module = [&](const std::uint32_t* words, std::size_t bytes,
                          VkShaderModule& module) {
@@ -943,11 +1016,20 @@ bool VulkanRenderer::createPipeline(std::string& error) {
       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
   assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
+  // Viewport/scissor are dynamic (set per frame), but pViewports /
+  // pScissors are still pointed at real values: the spec says they
+  // are ignored when dynamic, yet some Mali drivers dereference
+  // them during pipeline creation and SIGSEGV on nullptr.
+  VkViewport pipeline_viewport{0.f, 0.f, float(im.extent.width),
+                               float(im.extent.height), 0.f, 1.f};
+  VkRect2D pipeline_scissor{{0, 0}, im.extent};
   VkPipelineViewportStateCreateInfo viewport_state{};
   viewport_state.sType =
       VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
   viewport_state.viewportCount = 1;
-  viewport_state.scissorCount = 1;  // both dynamic, set per frame
+  viewport_state.pViewports = &pipeline_viewport;
+  viewport_state.scissorCount = 1;
+  viewport_state.pScissors = &pipeline_scissor;
 
   VkPipelineRasterizationStateCreateInfo raster{};
   raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
@@ -992,6 +1074,7 @@ bool VulkanRenderer::createPipeline(std::string& error) {
   layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
   layout_info.pushConstantRangeCount = 1;
   layout_info.pPushConstantRanges = &push_range;
+  crash::breadcrumb("createPipeline: layout");
   VkResult r = VK_SUCCESS;
   if (im.pipeline_layout == VK_NULL_HANDLE)
     r = vkCreatePipelineLayout(im.device, &layout_info, nullptr,
@@ -1018,6 +1101,7 @@ bool VulkanRenderer::createPipeline(std::string& error) {
   pipeline_info.layout = im.pipeline_layout;
   pipeline_info.renderPass = im.render_pass;
   pipeline_info.subpass = 0;
+  crash::breadcrumb("createPipeline: vkCreateGraphicsPipelines");
   r = vkCreateGraphicsPipelines(im.device, VK_NULL_HANDLE, 1,
                                 &pipeline_info, nullptr, &im.pipeline);
   vkDestroyShaderModule(im.device, vert, nullptr);
@@ -1100,8 +1184,7 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
     // A resize after a transient failure (e.g. zero extent while the
     // window was minimised) gets one recreate attempt per frame.
     std::string error;
-    if (createSwapchain(error) &&
-        (im.pipeline != VK_NULL_HANDLE || createPipeline(error))) {
+    if (createSwapchain(error)) {
       state_ = State::Ready;
       status_detail_.clear();
     } else {
@@ -1133,11 +1216,21 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
 
   if (im.swapchain_dirty) {
     std::string error;
-    if (!createSwapchain(error) ||
-        (im.pipeline == VK_NULL_HANDLE && !createPipeline(error))) {
+    if (!createSwapchain(error)) {
       state_ = State::Error;
       status_detail_ = "swapchain recreate: " + error;
       return kDrawError;
+    }
+  }
+  // MVP pipeline/buffers are created lazily here (see attach()):
+  // only the no-package host path needs them. A creation failure is
+  // a driver/shader rejection -- fall back to the CPU frame.
+  if (im.pipeline == VK_NULL_HANDLE || im.vertex_buffer == VK_NULL_HANDLE ||
+      im.index_buffer == VK_NULL_HANDLE) {
+    std::string error;
+    if (!createPipeline(error) || !createBuffers(error)) {
+      enterCpuFallback("MVP pipeline: " + error);
+      return kDrawUnavailable;
     }
   }
 
@@ -1488,6 +1581,9 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     error = "scene resources need device + render pass";
     return false;
   }
+  if (!pipelineLimitsOk(im.physical, sizeof(ScenePushConstants), 5,
+                        sizeof(render::SceneVertex), true, error))
+    return false;
   if (im.scene_gpu == nullptr) im.scene_gpu = new SceneGpuState();
   auto& sg = *im.scene_gpu;
   auto fail = [&](const std::string& why) {
@@ -1496,6 +1592,7 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     return false;
   };
 
+  crash::breadcrumb("createSceneResources: sampler/descriptors");
   if (sg.sampler == VK_NULL_HANDLE) {
     VkSamplerCreateInfo sampler_info{};
     sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -1564,6 +1661,7 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     return vkCreatePipelineLayout(im.device, &info, nullptr, &out) ==
            VK_SUCCESS;
   };
+  crash::breadcrumb("createSceneResources: pipeline layouts");
   if (sg.scene_pipeline_layout == VK_NULL_HANDLE &&
       !make_layout(sg.scene_set_layout, sg.scene_pipeline_layout))
     return fail("scene pipeline layout failed");
@@ -1616,11 +1714,18 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     assembly.sType =
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    // Non-null viewport/scissor even though dynamic (see
+    // createPipeline: some Mali drivers dereference them).
+    VkViewport pipeline_viewport{0.f, 0.f, float(im.extent.width),
+                                 float(im.extent.height), 0.f, 1.f};
+    VkRect2D pipeline_scissor{{0, 0}, im.extent};
     VkPipelineViewportStateCreateInfo viewport_state{};
     viewport_state.sType =
         VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     viewport_state.viewportCount = 1;
+    viewport_state.pViewports = &pipeline_viewport;
     viewport_state.scissorCount = 1;
+    viewport_state.pScissors = &pipeline_scissor;
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
@@ -1668,6 +1773,7 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     info.layout = layout;
     info.renderPass = im.render_pass;
     info.subpass = 0;
+    crash::breadcrumb("createSceneResources: vkCreateGraphicsPipelines");
     VkResult r = vkCreateGraphicsPipelines(im.device, VK_NULL_HANDLE, 1,
                                            &info, nullptr, &out);
     vkDestroyShaderModule(im.device, vert, nullptr);
@@ -1676,6 +1782,7 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
   };
 
   if (sg.scene_pipeline == VK_NULL_HANDLE) {
+    crash::breadcrumb("createSceneResources: scene pipeline");
     VkVertexInputAttributeDescription attrs[4]{};
     attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
     attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12};
@@ -1688,6 +1795,7 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
       return fail("scene pipeline creation failed");
   }
   if (sg.skinned_pipeline == VK_NULL_HANDLE) {
+    crash::breadcrumb("createSceneResources: skinned pipeline");
     VkVertexInputAttributeDescription attrs[5]{};
     attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
     attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12};
@@ -2069,8 +2177,7 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   std::string error;
   if (im.swapchain_dirty) {
     VkFormat old_format = im.swapchain_format;
-    if (!createSwapchain(error) ||
-        (im.pipeline == VK_NULL_HANDLE && !createPipeline(error))) {
+    if (!createSwapchain(error)) {
       state_ = State::Error;
       status_detail_ = "swapchain recreate: " + error;
       return kDrawError;
@@ -2089,8 +2196,12 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
       im.scene_gpu->skinned_pipeline == VK_NULL_HANDLE)
     crash::breadcrumb("drawSceneFrame: createSceneResources");
   if (!createSceneResources(error)) {
-    status_detail_ = "scene resources: " + error;
-    return kDrawError;
+    // Sampler/descriptor/layout/pipeline creation was rejected by
+    // the driver. Retrying every frame cannot fix that; release
+    // the surface and let the CPU fallback frame explain instead
+    // of an error panel over a Vulkan-owned surface.
+    enterCpuFallback("scene resources: " + error);
+    return kDrawUnavailable;
   }
   auto& sg = *im.scene_gpu;
   if (scene_dirty_) crash::breadcrumb("drawSceneFrame: uploadSceneMesh");

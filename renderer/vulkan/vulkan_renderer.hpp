@@ -1,28 +1,37 @@
 #pragma once
-// Vulkan renderer for the GameVerse native host (MVP scene).
+// Vulkan renderer for the GameVerse native host.
 //
-// Real: instance/device/queue selection, Android surface, swapchain
-// (recreated on resize / OUT_OF_DATE / SUBOPTIMAL), depth buffer,
-// render pass, graphics pipeline with push-constant MVP, vertex/index
-// buffers, 2 frames in flight with fences/semaphores. The MVP scene is
-// a rotating 3D triangle (perspective MVP) plus a 2D quad (ortho MVP)
-// that reacts to touch drag and gamepad axes -- proof the pipeline,
-// input path and frame loop work end to end, not a game scene. Loading
-// a published package's scene into this renderer is the next increment;
-// nothing here claims otherwise.
+// Two render paths share one swapchain/depth/render-pass:
+//  * Scene path (the game): textured merged-box scene mesh batched
+//    by declared texture (procedural textures + mip chains uploaded
+//    as sRGB sampled images), plus the protected Boy/Girl character
+//    either GPU-skinned (bone UBO, 64 joints) or CPU-skinned
+//    through the same textured pipeline. Geometry/textures come
+//    from gv/scene_render.hpp; this class owns only GPU objects.
+//  * MVP path (host test entry, no package loaded): rotating
+//    triangle + quad proving pipeline/input/frame loop.
+// drawSceneFrame() is used whenever a scene mesh is set; otherwise
+// drawFrame() draws the MVP scene. Status strings say which path
+// presented, how many batches/triangles, and which skinning path --
+// never frames that were not presented.
 //
 // Honest fallback: if Vulkan is missing (no loader/driver/device, no
 // graphics+present queue, surface/swapchain creation failure) the
 // renderer enters State::Unavailable/Error with a human-readable
-// reason in status(), drawFrame() returns kDrawUnavailable, and the
-// Kotlin layer draws a CPU fallback frame saying so. It never reports
-// frames it did not present.
+// reason in status(), draw calls return kDrawUnavailable, and the
+// Kotlin layer draws a CPU fallback frame saying so. Texture/buffer
+// upload failure on the scene path also fails the frame honestly
+// (kDrawError + reason) instead of presenting a partial scene.
 //
 // Threading: all methods must be called from one thread (the Android
 // UI thread via Choreographer today). Input arrives via InputState
 // atomics, so input producers may be on other threads.
+#include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "gv/scene_render.hpp"
 
 struct ANativeWindow;
 
@@ -45,6 +54,25 @@ class VulkanRenderer {
   static constexpr int kDrawUnavailable = 2;  // use CPU fallback
   static constexpr int kDrawError = 3;        // failed; see status()
 
+  // Per-frame scene state supplied by the host (session + kernel).
+  struct SceneFrame {
+    render::Mat4 viewProj = render::Mat4::identity();
+    float camPos[3] = {0, 0, 0};
+    float skyColor[4] = {0.53f, 0.81f, 0.92f, 1.f};  // declared sky
+    float fogDistance = 0;  // 0 = no fog declared
+    // Character (optional per frame).
+    bool hasCharacter = false;
+    bool gpuSkinning = true;  // false -> cpuCharVertices are drawn
+    render::Mat4 charMvp = render::Mat4::identity();  // VP * model
+    float charYaw = 0;
+    float charFog = 0;  // precomputed fog factor 0..1
+    // Packed bones (render::packBones); required for GPU skinning.
+    const std::array<float, render::kMaxGpuJoints * 16>* bones = nullptr;
+    // CPU-skinned vertices (world space) + indices; CPU path only.
+    const std::vector<render::SceneVertex>* cpuCharVertices = nullptr;
+    const std::vector<std::uint32_t>* cpuCharIndices = nullptr;
+  };
+
   VulkanRenderer();
   ~VulkanRenderer();
   VulkanRenderer(const VulkanRenderer&) = delete;
@@ -61,14 +89,33 @@ class VulkanRenderer {
   void resize(int width, int height);
   // Render+present one MVP frame. dt_seconds is clamped internally.
   int drawFrame(float dt_seconds, InputState& input);
+  // Render+present one textured scene (+character) frame. Requires
+  // setSceneMesh() first; returns kDrawNotReady without one.
+  int drawSceneFrame(const SceneFrame& frame);
   // Full teardown (device idle, all objects destroyed).
   void shutdown();
 
+  // Replace the scene mesh + its textures (one TextureImage per
+  // batch textureKey; missing keys get the procedural texture).
+  // CPU copies are kept; GPU upload happens on the next scene frame
+  // (device may not exist yet when the package loads).
+  void setSceneMesh(render::SceneMesh mesh,
+                    std::vector<render::TextureImage> textures);
+  bool hasSceneMesh() const { return scene_mesh_set_; }
+  void clearSceneMesh();
+  // Protected character mesh + atlas texture. atlasIsReal=false
+  // means the neutral fallback atlas is in use (status says so).
+  void setCharacter(render::CharacterMesh mesh,
+                    render::TextureImage atlas, bool atlasIsReal);
+  bool hasCharacter() const { return character_set_; }
+
   State state() const { return state_; }
   // One-line human status for the overlay / Settings: state, device
-  // name, swapchain size, presented frame count, or the failure reason.
+  // name, swapchain size, presented frame count, scene/character
+  // path actually presenting, or the failure reason.
   std::string status() const;
   std::uint64_t presentedFrames() const { return presented_frames_; }
+  float aspectRatio() const;
 
  private:
   struct Impl;
@@ -79,17 +126,37 @@ class VulkanRenderer {
   bool createPipeline(std::string& error);
   bool createBuffers(std::string& error);
   bool createFrameSync(std::string& error);
+  bool createSceneResources(std::string& error);
+  bool uploadSceneMesh(std::string& error);
+  bool uploadCharacter(std::string& error);
   void destroySwapchainObjects();
+  void destroySceneGpuObjects();
+  // Pipeline/resource creation was rejected by the driver: release
+  // swapchain+surface and enter State::Unavailable so the Kotlin
+  // layer draws its CPU fallback frame (lockCanvas) instead of an
+  // error panel over a Vulkan-owned surface.
+  void enterCpuFallback(const std::string& reason);
 
   Impl* impl_;  // Vulkan handles; defined in the .cpp
   State state_ = State::Uninitialized;
   std::string status_detail_;
   std::uint64_t presented_frames_ = 0;
   float time_seconds_ = 0.f;
-  float yaw_ = 0.f;    // touch-drag orbit offsets
+  float yaw_ = 0.f;    // touch-drag orbit offsets (MVP path)
   float pitch_ = 0.f;
   float quad_x_ = 0.f;  // gamepad/dpad quad offset (world units)
   float quad_y_ = 0.f;
+  // CPU-side scene/character data (uploaded lazily; see .cpp).
+  render::SceneMesh scene_mesh_;
+  std::vector<render::TextureImage> scene_textures_;
+  bool scene_mesh_set_ = false;
+  bool scene_dirty_ = false;
+  render::CharacterMesh character_mesh_;
+  render::TextureImage character_atlas_;
+  bool character_set_ = false;
+  bool character_dirty_ = false;
+  bool atlas_is_real_ = false;
+  std::string last_scene_status_;  // what the last scene frame drew
 };
 
 }  // namespace gv::host
