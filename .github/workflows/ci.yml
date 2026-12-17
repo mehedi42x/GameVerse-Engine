@@ -2,16 +2,29 @@ name: CI
 on: [push, pull_request]
 jobs:
   desktop:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install X11 headers (Linux desktop window backend)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev xvfb
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build -j
-      - run: ctest --test-dir build --output-on-failure
+      - run: cmake --build build -j 4 --config Release
+      - name: Test (Linux, real X11 window under Xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a ctest --test-dir build --output-on-failure
+      - name: Test (Windows/macOS, headless desktop layer)
+        if: runner.os != 'Linux'
+        run: ctest --test-dir build -C Release --output-on-failure
   sanitizers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libx11-dev
       - run: cmake -S . -B build -DGV_SANITIZERS=ON
-      - run: cmake --build build -j
+      - run: cmake --build build -j 4
       - run: ctest --test-dir build --output-on-failure
