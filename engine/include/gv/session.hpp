@@ -605,8 +605,8 @@ class GameSession {
   CharacterKind characterKind() const { return kind_; }
   const PackageScene& package() const { return package_; }
   const RuntimeDecl& decl() const { return decl_; }
-  Vec3 playerPos() const { return character_.pos; }
-  Vec3 playerVel() const { return character_.vel; }
+  const Vec3& playerPos() const { return character_.pos; }
+  const Vec3& playerVel() const { return character_.vel; }
   bool grounded() const { return character_.grounded; }
   float facingYaw() const { return facingYaw_; }
   Pose pose() const { return pose_; }
@@ -622,7 +622,7 @@ class GameSession {
   // so stride length matches ground speed: no foot-slide.
   double animTime() const { return animClock_; }
   float speed() const { return speed_; }
-  JumpAnim jumpAnim() const { return jumpAnim_; }
+  const JumpAnim& jumpAnim() const { return jumpAnim_; }
   bool autoRun() const { return autoRun_; }
   bool sitting() const { return sitting_; }
   bool lying() const { return lying_; }
@@ -638,7 +638,7 @@ class GameSession {
   void setCameraFollow(bool on) { follow_ = on; }  // default OFF (owner rule)
   void setInvertCamera(bool on) { invertCamera_ = on; }
   void setQuality(QualitySettings q) { quality_ = q; }
-  QualitySettings quality() const { return quality_; }
+  const QualitySettings& quality() const { return quality_; }
 
   // Declared input actions whose trigger fired this tick (ids only;
   // executing their instruction lists is the runtime kernel's job).
