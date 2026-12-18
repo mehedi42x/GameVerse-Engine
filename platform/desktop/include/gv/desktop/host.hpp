@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gv/desktop/audio.hpp"
+#include "gv/desktop/controls.hpp"
 #include "gv/desktop/input.hpp"
 #include "gv/desktop/window.hpp"
 #include "gv/runtime/audio.hpp"
@@ -45,6 +46,9 @@ class DesktopHost {
 
   IWindow& window() { return *window_; }
   runtime::InputState& input() { return input_; }
+  // Keyboard/mouse -> session controls (no touch buttons on desktop).
+  DesktopControls& controls() { return controls_; }
+  const std::vector<std::string>& extraKeys() const { return extraKeys_; }
   // Desktop audio when a device opened, otherwise the runtime Null
   // backend (available() true, silent) so game logic never branches.
   runtime::IAudioBackend& audio();
@@ -56,6 +60,8 @@ class DesktopHost {
   explicit DesktopHost(std::unique_ptr<IWindow> window);
   std::unique_ptr<IWindow> window_;
   runtime::InputState input_;
+  DesktopControls controls_;
+  std::vector<std::string> extraKeys_;
   DesktopAudioBackend audio_;
   runtime::NullAudioBackend nullAudio_;
   std::vector<WindowEvent> events_;
