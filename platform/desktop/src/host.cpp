@@ -55,6 +55,8 @@ bool DesktopHost::step(const std::function<void(const FrameInfo&)>& onFrame) {
                         now.time_since_epoch())
                         .count()));
   input_.endFrame();
+  extraKeys_.clear();
+  controls_.applyEvents(events_, extraKeys_);
 
   if (onFrame) onFrame(info);
   return open && !info.closeRequested && window_->isOpen();
