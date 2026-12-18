@@ -65,7 +65,10 @@ if(GV_ENGINE_ANDROID)
   endif()
   set(GV_ANDROID_SOURCES
       platform/android/cpp/jni_bridge.cpp
-      platform/android/cpp/aaudio_backend.cpp)
+      platform/android/cpp/aaudio_backend.cpp
+      runtime/src/kernel.cpp
+      runtime/src/save.cpp
+      runtime/src/core.cpp)
   if(GV_ENGINE_VULKAN)
     list(APPEND GV_ANDROID_SOURCES renderer/vulkan/vulkan_renderer.cpp)
   else()
@@ -74,7 +77,7 @@ if(GV_ENGINE_ANDROID)
   add_library(gv_runtime_android SHARED ${GV_ANDROID_SOURCES})
   set_target_properties(gv_runtime_android PROPERTIES OUTPUT_NAME gv_runtime)
   target_include_directories(gv_runtime_android PRIVATE
-      platform/android/cpp renderer/vulkan engine/include)
+      platform/android/cpp renderer/vulkan engine/include runtime/include)
   find_library(log-lib log)
   find_library(android-lib android)
   target_link_libraries(gv_runtime_android ${log-lib} ${android-lib} dl)
@@ -99,6 +102,7 @@ if(GV_ENGINE_DESKTOP)
   add_library(gv::platform::desktop ALIAS gv_platform_desktop)
   target_include_directories(gv_platform_desktop PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/engine/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/runtime/include>
     $<INSTALL_INTERFACE:include>)
   target_compile_features(gv_platform_desktop PUBLIC cxx_std_20)
@@ -138,7 +142,8 @@ endif()
 if(GV_ENGINE_TESTS AND GV_ENGINE_CORE)
   enable_testing()
   foreach(t engine_test phase456_test security_phase567_test gpu_wasm_test
-            gltf_audio_test wasm_skinning_test gvpkg_test)
+            gltf_audio_test wasm_skinning_test gvpkg_test session_test
+            scene_render_test)
     add_executable(gv_${t} tests/${t}.cpp)
     target_link_libraries(gv_${t} gv_engine)
     add_test(NAME gv_${t} COMMAND gv_${t})
@@ -178,7 +183,8 @@ if(GV_ENGINE_RUNTIME)
   list(APPEND GV_INSTALL_TARGETS gv_runtime gv_runtime_core gv_runtime_memory
        gv_runtime_sandbox gv_runtime_package gv_runtime_physics gv_runtime_audio
        gv_runtime_animation gv_runtime_input gv_runtime_asset
-       gv_runtime_multiplayer gv_runtime_facade)
+       gv_runtime_multiplayer gv_runtime_kernel gv_runtime_save
+       gv_runtime_facade)
 endif()
 if(GV_INSTALL_TARGETS)
   install(TARGETS ${GV_INSTALL_TARGETS} EXPORT GameVerseEngineTargets
