@@ -163,18 +163,23 @@ inline PackageScene loadPackageScene(std::span<const std::uint8_t> bytes,
 // the strict gate; the host never invents behaviour for them).
 // ------------------------------------------------------------------
 struct HudElement {
-  std::string id, kind, label, anchor, valuePath, maxPath;
+  std::string id, kind, label, anchor, valuePath, maxPath, action, icon;
+  std::string key;  // desktop key for kind=button (e.g. "F"); mobile shows touch button
   double valueConst = 0, maxConst = 0;
   bool valueIsConst = false, maxIsConst = false;
 };
 struct InputActionDecl {
   std::string id, control, trigger, label;
+  std::string key;  // optional desktop key binding (same package)
 };
 struct RuntimeDecl {
   bool present = false;
   std::vector<std::string> capabilities;
   std::vector<HudElement> hud;
   std::vector<InputActionDecl> inputActions;
+  // Optional developer character tuning (scene.runtime.character).
+  // Absent = platform defaults exactly (walk 4.2, sprint 6, scale 1).
+  float walkSpeed = 4.2f, sprintSpeed = 6.f, characterScale = 1.f;
   bool multiplayerEnabled = false;
   int maxPlayers = 1;  // developer-chosen, clamped 1..50, never hardcoded
   bool proximityVoice = false;
@@ -334,9 +339,17 @@ inline RuntimeDecl parseRuntimeDecl(std::string_view sceneJson) {
     HudElement el;
     if (!detail::jsonStr(o, "id", el.id, 64) || el.id.empty()) continue;
     if (!detail::jsonStr(o, "kind", el.kind, 16) ||
-        !detail::oneOf(el.kind, {"bar", "chip", "counter", "text"}))
+        !detail::oneOf(el.kind, {"bar", "chip", "counter", "text", "button"}))
+      continue;
+    // Default engine buttons are protected: a game can never
+    // declare/replace/restyle them, only ADD extra buttons.
+    if (detail::oneOf(el.id, {"jump","run","sit","lie","context",
+        "joystick","camera","chat","mic","speaker","settings","exit"}))
       continue;
     detail::jsonStr(o, "label", el.label, 128);
+    detail::jsonStr(o, "action", el.action, 64);
+    detail::jsonStr(o, "icon", el.icon, 64);
+    detail::jsonStr(o, "key", el.key, 16);
     if (!detail::jsonStr(o, "anchor", el.anchor, 24) ||
         !detail::oneOf(el.anchor, {"top-left", "top-center", "top-right",
                                    "bottom-left", "bottom-center",
@@ -368,15 +381,27 @@ inline RuntimeDecl parseRuntimeDecl(std::string_view sceneJson) {
     // remove/replace/restyle the engine behaviour itself.
     if (!detail::jsonStr(o, "control", a.control, 24) ||
         !detail::oneOf(a.control, {"jump", "run", "sit", "lie", "context",
-                                   "joystick", "camera"}))
+                                   "joystick", "camera", "hud-button"}))
       continue;
     if (!detail::jsonStr(o, "trigger", a.trigger, 16) ||
         !detail::oneOf(a.trigger, {"pressed", "held", "released", "axis"}))
       a.trigger = "pressed";
     detail::jsonStr(o, "label", a.label, 64);
+    detail::jsonStr(o, "key", a.key, 16);
     d.inputActions.push_back(std::move(a));
   }
 
+  std::string_view ch = detail::jsonBlock(rt, "character", '{', '}');
+  if (!ch.empty()) {
+    double v;
+    if (detail::jsonNum(ch, "walkSpeed", v))
+      d.walkSpeed = bounds::clampFinite(float(v), 0.5f, 12.f, 4.2f);
+    if (detail::jsonNum(ch, "sprintSpeed", v))
+      d.sprintSpeed = bounds::clampFinite(float(v), d.walkSpeed, 20.f, 6.f);
+    if (detail::jsonNum(ch, "scale", v))
+      d.characterScale = bounds::clampFinite(float(v), 0.5f, 2.5f, 1.f);
+  }
+  if (d.sprintSpeed < d.walkSpeed) d.sprintSpeed = d.walkSpeed;
   std::string_view mp = detail::jsonBlock(rt, "multiplayer", '{', '}');
   if (!mp.empty()) {
     bool enabled = false;
@@ -408,7 +433,53 @@ struct ControlState {
   float cameraDX = 0, cameraDY = 0;    // drag delta this frame (normalised)
   bool jump = false, run = false, sit = false, lie = false;
   bool context = false;
+  bool sprint = false;  // held sprint (desktop Shift / gamepad stick-click)
 };
+
+// ------------------------------------------------------------------
+// Platform input abstraction (Roblox-style): ONE game package, the
+// host picks the control surface. Mobile = fixed touch buttons +
+// joystick. Desktop = keyboard/mouse, NO touch buttons (developer
+// extra buttons fire from their declared "key" instead). Gamepad =
+// sticks/buttons, no touch buttons. Default engine controls are
+// protected on every platform; developers only ADD extra buttons.
+// ------------------------------------------------------------------
+enum class InputPlatform { Touch, KeyboardMouse, Gamepad };
+struct PlatformInputProfile {
+  InputPlatform platform;
+  bool showTouchControls;    // joystick + fixed default buttons
+  bool showExtraTouchButtons;
+  bool useKeyboardMouse;
+  bool useGamepad;
+};
+constexpr PlatformInputProfile profileFor(InputPlatform p) {
+  switch (p) {
+    case InputPlatform::Touch: return {p, true, true, false, false};
+    case InputPlatform::KeyboardMouse: return {p, false, false, true, false};
+    case InputPlatform::Gamepad: return {p, false, false, false, true};
+  }
+  return {InputPlatform::Touch, true, true, false, false};
+}
+// Desktop keyboard/mouse state -> the same ControlState the touch
+// HUD writes, so session/game logic never branches on platform.
+struct KeyMouseState {
+  bool forward=false, back=false, left=false, right=false;
+  bool jump=false, sprint=false, sit=false, lie=false, context=false;
+  float mouseDX=0, mouseDY=0;  // drag delta this frame (normalised)
+};
+inline ControlState controlsFromKeyMouse(const KeyMouseState& k) {
+  ControlState c;
+  c.joystickX = (k.right?1.f:0.f) - (k.left?1.f:0.f);
+  c.joystickY = (k.forward?1.f:0.f) - (k.back?1.f:0.f);
+  const float m = std::hypot(c.joystickX, c.joystickY);
+  if (m > 1.f) { c.joystickX/=m; c.joystickY/=m; }
+  // Full keyboard push = walk; Shift held = sprint (not auto-run toggle).
+  if (!k.sprint && m > 0.f) { c.joystickX*=0.8f; c.joystickY*=0.8f; }
+  c.cameraDX=k.mouseDX; c.cameraDY=k.mouseDY;
+  c.jump=k.jump; c.sprint=k.sprint; c.sit=k.sit; c.lie=k.lie;
+  c.context=k.context;
+  return c;
+}
 
 enum class Pose { Idle, Walk, Run, Jump, Sit, Lie, Crawl };
 inline const char* poseName(Pose p) {
@@ -462,6 +533,7 @@ struct DrawBoxItem {
   bool hasPaint=false, hasAccent=false, hasColor2=false;
   std::string sign;
   std::vector<Color> goods;
+  std::vector<ScenePart> parts;  // game-declared composite design
 };
 struct DrawList {
   std::vector<DrawBoxItem> boxes;  // nearest-first (streaming order)
@@ -484,6 +556,8 @@ class GameSession {
     solids_ = SceneLoader::solids(package_.scene);
     respawnPoint_ = package_.scene.spawn;
     character_ = Character{};
+    character_.half *= decl_.characterScale;
+    character_.height *= decl_.characterScale;
     character_.pos = respawnPoint_;
     character_.vel = {};
     character_.grounded = false;
@@ -569,6 +643,43 @@ class GameSession {
   // Declared input actions whose trigger fired this tick (ids only;
   // executing their instruction lists is the runtime kernel's job).
   const std::vector<std::string>& firedActions() const { return fired_; }
+  float characterScale() const { return decl_.characterScale; }
+  // Extra declared HUD button pressed (host touch). Only ids the
+  // game declared as kind=button are accepted; default engine
+  // buttons never route through here.
+  void pressHudButton(const std::string& id) {
+    for (const auto& el : decl_.hud)
+      if (el.kind == "button" && el.id == id) {
+        pendingButtons_.push_back(el.action.empty() ? el.id : el.action);
+        return;
+      }
+  }
+
+  // Desktop: developer extra button fired by its declared key.
+  // Returns true when a declared button/action matched.
+  bool pressHudButtonByKey(const std::string& key) {
+    if (key.empty()) return false;
+    for (const auto& el : decl_.hud)
+      if (el.kind == "button" && el.key == key) {
+        pendingButtons_.push_back(el.action.empty() ? el.id : el.action);
+        return true;
+      }
+    for (const auto& a : decl_.inputActions)
+      if (!a.key.empty() && a.key == key) {
+        pendingButtons_.push_back(a.id);
+        return true;
+      }
+    return false;
+  }
+  // HUD elements visible on a platform: desktop/gamepad hide touch
+  // buttons (key/gamepad fires them), everything else identical.
+  std::vector<HudElement> hudForPlatform(InputPlatform p) const {
+    auto prof = profileFor(p);
+    std::vector<HudElement> out;
+    for (const auto& el : decl_.hud)
+      if (el.kind != "button" || prof.showExtraTouchButtons) out.push_back(el);
+    return out;
+  }
 
   void tick(const ControlState& in, float dt) {
     if (!started_) return;
@@ -576,6 +687,8 @@ class GameSession {
     if (dt <= 0.f) return;
     elapsed_ += dt;
     fired_.clear();
+    for (auto& b : pendingButtons_) fired_.push_back(b);
+    pendingButtons_.clear();
 
     ControlState c = in;
     c.joystickX = bounds::clampFinite(c.joystickX, -1.f, 1.f, 0.f);
@@ -654,7 +767,7 @@ class GameSession {
       sprint = true;
     } else if (joyMag > 0.05f) {
       wish = fwd * c.joystickY + right * c.joystickX;
-      sprint = joyMag > 0.92f;  // joystick full-push sprints
+      sprint = joyMag > 0.92f || c.sprint;  // full-push / Shift
       if (lying_) {  // crawl: same direction, walk pace cap via magnitude
         float m = std::min(wish.length(), 0.35f);
         wish = wish.normalized() * m;
@@ -669,7 +782,7 @@ class GameSession {
     const float groundY = package_.scene.voidY - 100.f;
     CharacterController::step(character_, wish, sprint,
                               jumpPressed && !sitting_, dt, solids_,
-                              groundY);
+                              groundY, decl_.walkSpeed, decl_.sprintSpeed);
 
     // World bounds clamp (declared; never a game concept).
     if (package_.scene.hasBounds) {
@@ -767,7 +880,7 @@ class GameSession {
       item.type=o.type; item.paint=o.paint; item.accent=o.accent;
       item.color2=o.color2; item.hasPaint=o.hasPaint;
       item.hasAccent=o.hasAccent; item.hasColor2=o.hasColor2;
-      item.sign=o.sign; item.goods=o.goods;
+      item.sign=o.sign; item.goods=o.goods; item.parts=o.parts;
       out.boxes.push_back(std::move(item));
     };
     for (const auto& p : package_.scene.platforms) consider(p, true);
@@ -859,7 +972,7 @@ class GameSession {
   JumpAnim jumpAnim_{};
   bool autoRun_ = false, sitting_ = false, lying_ = false;
   ControlState prev_{};
-  std::vector<std::string> fired_;
+  std::vector<std::string> fired_, pendingButtons_;
   int respawns_ = 0;
   double elapsed_ = 0;
 };
