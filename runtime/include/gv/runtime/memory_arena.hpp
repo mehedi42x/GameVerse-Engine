@@ -42,7 +42,9 @@ class Arena {
     offset_ += pad + bytes;
     if (offset_ > peak_) peak_ = offset_;
     ++allocations_;
-    return buffer_.get() + (offset_ - bytes);
+    std::byte* basePtr = buffer_.get();
+    std::byte* result = basePtr + (offset_ - bytes);
+    return static_cast<void*>(result);
   }
 
   std::span<std::byte> allocateBytes(std::size_t bytes,
