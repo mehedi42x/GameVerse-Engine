@@ -180,11 +180,19 @@ if(GV_ENGINE_DESKTOP)
   list(APPEND GV_INSTALL_TARGETS gv_platform_desktop)
 endif()
 if(GV_ENGINE_RUNTIME)
-  list(APPEND GV_INSTALL_TARGETS gv_runtime gv_runtime_core gv_runtime_memory
-       gv_runtime_sandbox gv_runtime_package gv_runtime_physics gv_runtime_audio
-       gv_runtime_animation gv_runtime_input gv_runtime_asset
-       gv_runtime_multiplayer gv_runtime_kernel gv_runtime_save
-       gv_runtime_facade)
+  # Only install runtime targets that were actually defined. This keeps
+  # configure/install working if a runtime module (e.g. kernel/save) is
+  # absent or disabled, instead of failing with "install TARGETS given
+  # target gv_runtime_kernel which does not exist".
+  foreach(_gv_rt gv_runtime gv_runtime_core gv_runtime_memory
+                 gv_runtime_sandbox gv_runtime_package gv_runtime_physics
+                 gv_runtime_audio gv_runtime_animation gv_runtime_input
+                 gv_runtime_asset gv_runtime_multiplayer gv_runtime_kernel
+                 gv_runtime_save gv_runtime_facade)
+    if(TARGET ${_gv_rt})
+      list(APPEND GV_INSTALL_TARGETS ${_gv_rt})
+    endif()
+  endforeach()
 endif()
 if(GV_INSTALL_TARGETS)
   install(TARGETS ${GV_INSTALL_TARGETS} EXPORT GameVerseEngineTargets
