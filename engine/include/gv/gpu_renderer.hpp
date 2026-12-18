@@ -395,7 +395,7 @@ class IGpuRenderer {
 class Gles3Renderer : public IGpuRenderer {
  public:
   Gles3Renderer() = default;
-  ~Gles3Renderer() override { shutdown(); }
+  ~Gles3Renderer() override { shutdownImpl(); }
   Gles3Renderer(const Gles3Renderer&) = delete;
   Gles3Renderer& operator=(const Gles3Renderer&) = delete;
 
@@ -551,7 +551,8 @@ class Gles3Renderer : public IGpuRenderer {
     return GpuStatus::Ok;
   }
 
-  void shutdown() override {
+  void shutdown() override { shutdownImpl(); }
+  void shutdownImpl() {
     if (ebo_) glDeleteBuffers(1, &ebo_);
     if (vbo_) glDeleteBuffers(1, &vbo_);
     if (vao_) glDeleteVertexArrays(1, &vao_);
@@ -630,7 +631,8 @@ class Gles3Renderer : public IGpuRenderer {
     out_stats = {};
     return GpuStatus::Unavailable;  // nothing drawn; caller falls back
   }
-  void shutdown() override {}
+  void shutdown() override { shutdownImpl(); }
+  void shutdownImpl() {}
   const std::string& lastError() const override { return last_error_; }
   bool initialized() const { return false; }
 

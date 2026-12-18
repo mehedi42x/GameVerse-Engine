@@ -209,7 +209,7 @@ class GvChar {
   bool samplePose(Pose pose, float animT, Pose prevPose, float blend01,
                   std::vector<std::array<float, 16>>& bonesOut,
                   float speed = -1.f,
-                  JumpAnim jump = JumpAnim{}) const {
+                  const JumpAnim& jump = JumpAnim{}) const {
     if (!ok) return false;
     std::vector<std::array<float, 7>> trs(joints);
     sampleTrs(pose, animT, speed, trs, jump);
@@ -432,10 +432,12 @@ class GvChar {
     auto lerpK = [](const K& a, const K& b, float t) {
       t = std::clamp(t, 0.f, 1.f);
       t = t * t * (3 - 2 * t);  // smoothstep
-      K o; float* op = &o.hips;
-      const float* ap = &a.hips; const float* bp = &b.hips;
-      for (int i = 0; i < 10; i++) op[i] = ap[i] + (bp[i] - ap[i]) * t;
-      return o;
+      auto mix = [t](float x, float y) { return x + (y - x) * t; };
+      return K{mix(a.hips, b.hips),       mix(a.lean, b.lean),
+               mix(a.thighF, b.thighF),   mix(a.shinF, b.shinF),
+               mix(a.thighB, b.thighB),   mix(a.shinB, b.shinB),
+               mix(a.armSwing, b.armSwing), mix(a.armRaise, b.armRaise),
+               mix(a.elbow, b.elbow),     mix(a.toe, b.toe)};
     };
     K k;
     if (!j.airborne && j.landTime < 0.24f) {
@@ -508,7 +510,7 @@ class GvChar {
   // prone/crawl animT*0.9; moveW/runW from ground speed.
   void sampleTrs(Pose pose, float animT, float speed,
                  std::vector<std::array<float, 7>>& trs,
-                 JumpAnim jump = JumpAnim{}) const {
+                 const JumpAnim& jump = JumpAnim{}) const {
     if (pose == Pose::Jump) {
       proceduralJump(jump, animT, trs);
       return;
