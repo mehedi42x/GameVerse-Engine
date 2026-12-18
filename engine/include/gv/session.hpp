@@ -512,14 +512,14 @@ struct QualitySettings {
   enum class Tier { Low, Medium, High, Ultra } tier = Tier::High;
   float loadRadius() const {
     switch (tier) {
-      case Tier::Low: return 132.f;
-      case Tier::Medium: return 196.f;
-      case Tier::High: return 262.f;
-      case Tier::Ultra: return 326.f;
+      case Tier::Low: return 200.f;
+      case Tier::Medium: return 300.f;
+      case Tier::High: return 400.f;
+      case Tier::Ultra: return 500.f;
     }
-    return 262.f;
+    return 400.f;
   }
-  float unloadRadius() const { return loadRadius() + 64.f; }
+  float unloadRadius() const { return loadRadius() + 96.f; }
 };
 
 struct DrawBoxItem {

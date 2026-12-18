@@ -294,9 +294,43 @@ struct SceneMesh {
   std::vector<SceneVertex> vertices;
   std::vector<std::uint32_t> indices;
   std::vector<SceneBatch> batches;  // one draw per texture key
+  // Spatial cells (32 m grid): same merged geometry, grouped so the
+  // renderer frustum-culls whole off-screen cells instead of drawing
+  // the entire loaded area every frame (quality unchanged: every
+  // visible triangle is identical, only off-screen work is skipped).
+  struct Cell {
+    float min[3], max[3];
+    std::vector<SceneBatch> batches;
+  };
+  std::vector<Cell> cells;
   std::size_t boxes = 0;
   bool empty() const { return indices.empty(); }
 };
+// Frustum planes from a view-projection matrix (Vulkan clip z in
+// [0,w]). Plane: ax+by+cz+d >= 0 is inside.
+struct Frustum { float plane[6][4]; };
+inline Frustum frustumFromViewProj(const Mat4& vp) {
+  Frustum f{};
+  auto row = [&](int r, int c) { return vp.at(r, c); };
+  const int sign[6] = {1,-1,1,-1,0,-1};
+  const int axis[6] = {0,0,1,1,2,2};
+  for (int i = 0; i < 6; i++)
+    for (int c = 0; c < 4; c++)
+      f.plane[i][c] = (i == 4) ? row(2, c)
+                               : row(3, c) + sign[i] * row(axis[i], c);
+  return f;
+}
+inline bool cellVisible(const Frustum& f, const SceneMesh::Cell& cell) {
+  for (int i = 0; i < 6; i++) {
+    const float* p = f.plane[i];
+    // p-vertex: corner farthest along the plane normal.
+    float x = p[0] >= 0 ? cell.max[0] : cell.min[0];
+    float y = p[1] >= 0 ? cell.max[1] : cell.min[1];
+    float z = p[2] >= 0 ? cell.max[2] : cell.min[2];
+    if (p[0]*x + p[1]*y + p[2]*z + p[3] < 0) return false;
+  }
+  return true;
+}
 
 // One renderable declared object (session draw-list item).
 struct RenderBox {
@@ -309,6 +343,7 @@ struct RenderBox {
   bool hasPaint=false, hasAccent=false, hasColor2=false;
   std::string sign;
   std::vector<Color> goods;
+  std::vector<ScenePart> parts;
 };
 inline std::vector<RenderBox> renderBoxes(const session::DrawList& dl) {
   std::vector<RenderBox> out;
@@ -317,7 +352,7 @@ inline std::vector<RenderBox> renderBoxes(const session::DrawList& dl) {
     RenderBox r{b.center, b.size, b.color, b.rotY, b.texture};
     r.type=b.type; r.paint=b.paint; r.accent=b.accent; r.color2=b.color2;
     r.hasPaint=b.hasPaint; r.hasAccent=b.hasAccent; r.hasColor2=b.hasColor2;
-    r.sign=b.sign; r.goods=b.goods;
+    r.sign=b.sign; r.goods=b.goods; r.parts=b.parts;
     out.push_back(std::move(r));
   }
   return out;
@@ -344,6 +379,7 @@ struct Emitter {
   SceneMesh& mesh;
   std::map<std::string, std::vector<std::uint32_t>>& batchIdx;
   Vec3 center; float cr, sr;
+  float pitchPivot[3]={0,0,0}; float curPitch=0;
   std::string tex = "none";
   Emitter(SceneMesh& m, std::map<std::string, std::vector<std::uint32_t>>& b,
           const RenderBox& o)
@@ -354,6 +390,12 @@ struct Emitter {
   }
   void vert(float x, float y, float z, float nx, float ny, float nz,
             float u, float v, Color c) {
+    if (curPitch != 0) {
+      float cp=std::cos(curPitch), sp=std::sin(curPitch);
+      float dy=y-pitchPivot[1], dz=z-pitchPivot[2];
+      y=pitchPivot[1]+dy*cp-dz*sp; z=pitchPivot[2]+dy*sp+dz*cp;
+      float ny2=ny*cp-nz*sp; nz=ny*sp+nz*cp; ny=ny2;
+    }
     SceneVertex sv{};
     sv.pos[0] = center.x + x * cr + z * sr;
     sv.pos[1] = center.y + y;
@@ -365,9 +407,18 @@ struct Emitter {
     sv.color[2] = c.b / 255.f; sv.color[3] = c.a / 255.f;
     mesh.vertices.push_back(sv);
   }
+  std::vector<std::uint32_t>* triCache = nullptr;
+  std::string triCacheTex;
   void tri(std::uint32_t a, std::uint32_t b, std::uint32_t c) {
-    auto& idx = batchIdx[tex.empty() ? "none" : tex];
-    idx.insert(idx.end(), {a, b, c});
+    // Cache the batch vector: a std::map<std::string> lookup per
+    // triangle made mesh rebuilds cost ~13 ms on desktop (far more
+    // on a phone CPU) -- the periodic 8-10 FPS dip on area rebuild.
+    const std::string& key = tex.empty() ? "none" : tex;
+    if (triCache == nullptr || triCacheTex != key) {
+      triCache = &batchIdx[key];
+      triCacheTex = key;
+    }
+    triCache->push_back(a); triCache->push_back(b); triCache->push_back(c);
   }
   // Box, optional pitch about local X (roof slabs / awning).
   void box(float x, float y, float z, float sx, float sy, float sz,
@@ -390,7 +441,11 @@ struct Emitter {
         vert(x + l[0], y + py, z + pz, f.n[0], ny, nz,
              (cn[0]*0.5f+0.5f) * size[f.u], (cn[1]*0.5f+0.5f) * size[f.v], c);
       }
-      if (f.s > 0) { tri(base,base+1,base+2); tri(base,base+2,base+3); }
+      // Winding must match the outward normal on every face: the
+      // (u,v) corner order is left-handed for x/y faces, right-
+      // handed for z faces (verified numerically per shape).
+      bool flip = (na != 2) != (f.s < 0);
+      if (!flip) { tri(base,base+1,base+2); tri(base,base+2,base+3); }
       else { tri(base,base+2,base+1); tri(base,base+3,base+2); }
     }
   }
@@ -415,7 +470,8 @@ struct Emitter {
       }
   }
   void cone(float x, float y, float z, float rx, float rz, float h,
-            Color c, int seg = 10) {
+            Color c, int seg = 10, float pitch = 0) {
+    pitchPivot[0]=x; pitchPivot[1]=y; pitchPivot[2]=z; curPitch=pitch;
     std::uint32_t base = std::uint32_t(mesh.vertices.size());
     vert(x, y + h/2, z, 0, 1, 0, 0.5f, 1, c);
     for (int j = 0; j <= seg; j++) {
@@ -423,10 +479,12 @@ struct Emitter {
       vert(x + rx*std::sin(th), y - h/2, z + rz*std::cos(th),
            std::sin(th), 0.3f, std::cos(th), float(j)/seg*2, 0, c);
     }
-    for (int j = 0; j < seg; j++) tri(base, base+2+j, base+1+j);
+    for (int j = 0; j < seg; j++) tri(base, base+1+j, base+2+j);
+    curPitch=0;
   }
   void cyl(float x, float y, float z, float rx, float rz, float h,
-           Color c, int seg = 12) {
+           Color c, int seg = 12, float pitch = 0) {
+    pitchPivot[0]=x; pitchPivot[1]=y; pitchPivot[2]=z; curPitch=pitch;
     std::uint32_t base = std::uint32_t(mesh.vertices.size());
     for (int ring = 0; ring < 2; ring++)
       for (int j = 0; j <= seg; j++) {
@@ -447,6 +505,7 @@ struct Emitter {
       tri(cb, base+seg+1+j, base+seg+2+j);
       tri(cb+1, base+j+1, base+j);
     }
+    curPitch=0;
   }
   // Segment (tapered cylinder between two local points) for
   // trunks/branches/awning scallops.
@@ -477,15 +536,51 @@ struct Emitter {
 };
 }  // namespace detail
 
-// Build the merged mesh with declared-type design geometry (the
-// Capacitor design, ported): station = single-room mini-store,
-// house, tree, cell plot bed, sign board, keeper figure, sphere/
-// cone/cylinder shapes. UVs tile once per world metre on boxes.
+// Build the merged mesh. Fully generic declarative rendering: the
+// app knows only primitive shapes (box/sphere/cone/cylinder/
+// segment). A game package declares any composite design as parts
+// (scene.composites / object.parts, fractions of object size,
+// colour placeholders $color/$paint/$accent/$color2/$goodsN), so a
+// new developer design renders with no app update. Objects without
+// parts render as their declared primitive shape.
+inline Color resolvePartColor(const RenderBox& o, const ScenePart& part) {
+  const std::string& c = part.color;
+  Color base = o.color;
+  if (c == "$paint" && o.hasPaint) base = o.paint;
+  else if (c == "$accent" && o.hasAccent) base = o.accent;
+  else if (c == "$color2" && o.hasColor2) base = o.color2;
+  else if (c.rfind("$goods", 0) == 0 && !o.goods.empty()) {
+    int idx = c.size() > 6 ? c[6] - '0' : 0;
+    if (idx < 0) idx = 0;
+    base = o.goods[std::size_t(idx) % o.goods.size()];
+  } else if (!c.empty() && c[0] == '#') {
+    auto nib = [](char ch) -> int {
+      if (ch >= '0' && ch <= '9') return ch - '0';
+      if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+      if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+      return -1;
+    };
+    if (c.size() == 7) {
+      int v[6]; bool ok = true;
+      for (int i = 0; i < 6; i++) { v[i] = nib(c[1+i]); ok = ok && v[i] >= 0; }
+      if (ok) base = Color{std::uint8_t(v[0]*16+v[1]),
+                           std::uint8_t(v[2]*16+v[3]),
+                           std::uint8_t(v[4]*16+v[5]), 255};
+    }
+  }
+  return detail::mulCol(base, part.shade);
+}
 inline SceneMesh buildSceneMesh(std::span<const RenderBox> boxes,
                                 std::size_t* skipped = nullptr) {
   SceneMesh mesh;
-  std::map<std::string, std::vector<std::uint32_t>> batchIdx;
-  using detail::hexCol; using detail::mulCol;
+  mesh.vertices.reserve(boxes.size() * 96);
+  mesh.indices.reserve(boxes.size() * 144);
+  // 32 m spatial cells for frustum culling (see SceneMesh::Cell).
+  struct CellBuild {
+    std::map<std::string, std::vector<std::uint32_t>> batchIdx;
+    float min[3] = {1e30f,1e30f,1e30f}, max[3] = {-1e30f,-1e30f,-1e30f};
+  };
+  std::map<std::int64_t, CellBuild> cellBuild;
   for (const RenderBox& o : boxes) {
     if (!o.center.isFinite() || !o.size.isFinite() || o.size.x <= 0 ||
         o.size.y <= 0 || o.size.z <= 0) {
@@ -493,218 +588,73 @@ inline SceneMesh buildSceneMesh(std::span<const RenderBox> boxes,
       continue;
     }
     mesh.boxes++;
-    detail::Emitter e(mesh, batchIdx, o);
+    const std::int64_t cellKey =
+        (std::int64_t(std::floor(o.center.x / 16.f)) << 32) |
+        std::uint32_t(std::floor(o.center.z / 16.f));
+    CellBuild& cell = cellBuild[cellKey];
+    detail::Emitter e(mesh, cell.batchIdx, o);
+    const std::size_t vertStart = mesh.vertices.size();
+    // AABB expanded from the actually emitted vertices below, after
+    // the object is built (accurate for composites/rotated parts).
+    struct ExpandAabb {
+      SceneMesh& mesh; CellBuild& cell; std::size_t start;
+      ~ExpandAabb() {
+        for (std::size_t i = start; i < mesh.vertices.size(); i++)
+          for (int a = 0; a < 3; a++) {
+            cell.min[a] = std::min(cell.min[a], mesh.vertices[i].pos[a]);
+            cell.max[a] = std::max(cell.max[a], mesh.vertices[i].pos[a]);
+          }
+      }
+    } expand{mesh, cell, vertStart};
     float sx=o.size.x, sy=o.size.y, sz=o.size.z;
-    Color main = o.color;
-    const std::string& t = o.type;
+    if (!o.parts.empty()) {
+      for (const ScenePart& part : o.parts) {
+        e.tex = part.texture.empty() ? "none" : part.texture;
+        Color c = resolvePartColor(o, part);
+        float x=part.pos.x*sx, y=part.pos.y*sy, z=part.pos.z*sz;
+        float px=std::fabs(part.size.x*sx), py=std::fabs(part.size.y*sy),
+              pz=std::fabs(part.size.z*sz);
+        int seg = part.seg > 0 ? part.seg : 12;
+        if (part.shape == "sphere")
+          e.sphere(x,y,z,px/2,py/2,pz/2,c,seg);
+        else if (part.shape == "cone")
+          e.cone(x,y,z,px/2,pz/2,py,c,seg,part.pitch);
+        else if (part.shape == "cylinder")
+          e.cyl(x,y,z,px/2,pz/2,py,c,seg,part.pitch);
+        else if (part.shape == "segment")
+          e.seg(x,y,z,part.end.x*sx,part.end.y*sy,part.end.z*sz,
+                std::fabs(part.r*sx),c,seg > 0 ? seg : 8);
+        else
+          e.box(x,y,z,px,py,pz,c,part.pitch);
+      }
+      continue;
+    }
     e.tex = o.texture.empty() ? "none" : o.texture;
-    if (t == "station") {
-      // Single-room mini-store (owner reference): cream walls,
-      // coloured pillars, striped scalloped awning, sign board,
-      // wood counter, register, shelves+goods, Open sign board.
-      Color trim = o.hasPaint ? o.paint : hexCol(0x7c3aed);
-      Color accent = o.hasAccent ? o.accent : hexCol(0xa855f7);
-      std::vector<Color> goods = o.goods.empty()
-          ? std::vector<Color>{hexCol(0x22c55e),hexCol(0xf59e0b),hexCol(0x38bdf8)}
-          : o.goods;
-      float floorY=-sy/2, wallTop=floorY+3.25f, frontZ=sz/2-0.15f;
-      Color cream=hexCol(0xfff7e8), warm=hexCol(0xfde8c8), white=hexCol(0xffffff);
-      Color wood=hexCol(0xb07a45), woodD=hexCol(0x7c4a21), woodL=hexCol(0xc98d54);
-      e.tex="none";
-      e.box(0,floorY+0.06f,0.25f,sx+0.9f,0.12f,sz+1.1f,hexCol(0x9aa3b2));
-      e.tex="wood"; e.box(0,floorY+0.16f,0,sx,0.10f,sz,wood); e.tex="none";
-      e.box(0,floorY+1.625f,-sz/2+0.15f,sx,3.25f,0.3f,warm);
-      for (int sd : {-1,1}) {
-        e.box(sd*(sx/2-0.15f),floorY+1.625f,0,0.3f,3.25f,sz,cream);
-        e.box(sd*(sx/2-0.28f),floorY+1.55f,frontZ,0.56f,3.10f,0.42f,trim);
-        e.box(sd*(sx/2-0.28f),floorY+0.22f,frontZ+0.04f,0.72f,0.44f,0.54f,trim);
-        e.box(sd*(sx/2-0.28f),floorY+3.02f,frontZ+0.04f,0.72f,0.30f,0.54f,trim);
-      }
-      e.box(0,wallTop-0.18f,frontZ,sx,0.36f,0.34f,cream);
-      e.box(0,floorY+3.08f,sz*0.05f,1.7f,0.08f,0.55f,hexCol(0xfff3b0));
-      e.box(0,wallTop+0.14f,0,sx+0.55f,0.28f,sz+0.55f,trim);
-      e.box(0,wallTop+0.95f,frontZ-0.55f,sx*0.86f,1.18f,0.30f,trim);
-      e.box(0,wallTop+0.95f,frontZ-0.36f,sx*0.80f,1.02f,0.06f,accent);
-      int stripes=10; float awW=sx+0.7f, stripeW=awW/stripes;
-      for (int ai=0;ai<stripes;ai++) {
-        float ax=-awW/2+stripeW*(ai+0.5f);
-        Color acol = ai%2 ? white : trim;
-        e.box(ax,wallTop-0.28f,frontZ+0.52f,stripeW+0.02f,0.10f,1.35f,acol,0.42f);
-        e.seg(ax,wallTop-0.55f,frontZ+1.02f,ax,wallTop-0.55f,frontZ+1.16f,
-              stripeW*0.52f,acol,8);
-      }
-      e.tex="wood";
-      e.box(0,floorY+0.62f,sz*0.20f,sx*0.86f,1.10f,0.62f,woodD);
-      e.box(0,floorY+1.20f,sz*0.20f,sx*0.90f,0.10f,0.82f,woodL);
-      for (int pi=0;pi<4;pi++)
-        e.box(-sx*0.32f+pi*sx*0.21f,floorY+0.62f,sz*0.20f+0.34f,
-              sx*0.17f,0.86f,0.05f,wood);
-      e.tex="none";
-      e.box(sx*0.30f,floorY+1.42f,sz*0.20f,0.62f,0.36f,0.10f,hexCol(0x1f2430));
-      e.box(sx*0.30f,floorY+1.28f,sz*0.20f+0.10f,0.66f,0.08f,0.42f,hexCol(0x2b303c));
-      for (int sh=0;sh<2;sh++) {
-        float shelfY=floorY+1.55f+sh*0.85f;
-        e.tex="wood"; e.box(-sx/2+0.62f,shelfY,-sz*0.08f,0.72f,0.08f,sz*0.52f,woodD);
-        e.tex="none";
-        for (int si=0;si<4;si++)
-          e.box(-sx/2+0.62f,shelfY+0.27f,-sz*0.28f+si*sz*0.14f,
-                0.52f,0.46f,0.40f,goods[(si+sh*2)%goods.size()]);
-      }
-      for (int gi=0;gi<3;gi++)
-        e.box(-sx*0.34f+gi*0.52f,floorY+1.46f,sz*0.20f,0.44f,0.42f,0.40f,
-              goods[gi%goods.size()]);
-      e.box(sx/2+0.42f,floorY+2.62f,frontZ+0.30f,1.15f,0.10f,0.10f,hexCol(0x3b2f2f));
-      e.box(sx/2+0.44f,floorY+1.82f,frontZ+0.30f,1.30f,0.82f,0.10f,hexCol(0xa16207));
-    } else if (t == "house") {
-      float wallH=sy*0.62f, wallY=-sy/2+wallH/2;
-      e.tex="none";
-      e.box(0,wallY,0,sx,wallH,sz,main);
-      float roofY=-sy/2+wallH+sy*0.16f;
-      e.box(0,roofY,sz*0.24f,sx*1.12f,sy*0.09f,sz*0.62f,hexCol(0xb45309),0.62f);
-      e.box(0,roofY,-sz*0.24f,sx*1.12f,sy*0.09f,sz*0.62f,hexCol(0x92400e),-0.62f);
-      e.box(sx*0.30f,sy*0.34f,-sz*0.16f,sx*0.14f,sy*0.30f,sz*0.14f,hexCol(0x78716c));
-      e.box(0,-sy/2+wallH*0.36f,sz/2+0.03f,sx*0.24f,wallH*0.72f,0.08f,hexCol(0x7c4a21));
-      e.sphere(sx*0.08f,-sy/2+wallH*0.36f,sz/2+0.09f,0.045f,0.045f,0.045f,hexCol(0xfbbf24),8);
-      for (int sd : {-1,1}) {
-        e.box(sd*sx*0.30f,wallY+wallH*0.12f,sz/2+0.03f,sx*0.22f,wallH*0.34f,0.07f,hexCol(0x7dd3fc));
-        e.box(sd*sx*0.30f,wallY+wallH*0.12f,sz/2+0.11f,sx*0.24f,0.05f,0.04f,hexCol(0xffffff));
-      }
-    } else if (t == "tree" || t == "fruit-tree") {
-      Color trunk=hexCol(0x6b4423), barkD=hexCol(0x4a2f18);
-      e.tex="wood";
-      e.seg(0,-sy/2,0,0,-sy*0.02f,0,sx*0.075f,trunk,8);
-      for (int i=0;i<4;i++) {
-        float ra=i*3.14159265f/2+0.35f;
-        e.seg(0,-sy/2+0.10f,0,std::sin(ra)*sx*0.20f,-sy/2+0.02f,
-              std::cos(ra)*sz*0.20f,sx*0.035f,barkD,6);
-      }
-      const float be[4][3]={{-0.34f,0.28f,0.10f},{0.34f,0.32f,-0.08f},
-                            {-0.18f,0.42f,-0.22f},{0.20f,0.46f,0.20f}};
-      for (auto& b:be)
-        e.seg(0,-sy*0.04f,0,b[0]*sx,(b[1]-0.5f)*sy,b[2]*sz,sx*0.038f,trunk,6);
-      e.tex="grass";
-      e.sphere(0,sy*0.24f,0,sx*0.48f,sy*0.27f,sz*0.48f,main,12);
-      e.sphere(-sx*0.30f,sy*0.10f,sz*0.14f,sx*0.32f,sy*0.20f,sz*0.32f,mulCol(main,0.82f),10);
-      e.sphere(sx*0.30f,sy*0.14f,-sz*0.12f,sx*0.34f,sy*0.22f,sz*0.34f,mulCol(main,1.08f),10);
-      e.sphere(-sx*0.16f,sy*0.38f,-sz*0.18f,sx*0.30f,sy*0.19f,sz*0.30f,hexCol(0x16a34a),10);
-      e.sphere(sx*0.18f,sy*0.40f,sz*0.16f,sx*0.28f,sy*0.18f,sz*0.28f,hexCol(0x65a30d),10);
-      e.sphere(0,sy*0.46f,0,sx*0.27f,sy*0.16f,sz*0.27f,mulCol(main,1.12f),10);
-    } else if (t == "cell") {
-      // Plot bed: declared colour (locked grass green / unlocked
-      // soil brown), wood border, furrow rows on soil.
-      e.box(0,0,0,sx,sy,sz,main);
-      Color edge=hexCol(0x5b3a1a);
-      e.tex="wood";
-      e.box(0,sy*0.32f,sz/2-0.05f,sx+0.06f,sy*0.55f,0.18f,edge);
-      e.box(0,sy*0.32f,-sz/2+0.05f,sx+0.06f,sy*0.55f,0.18f,edge);
-      e.box(sx/2-0.05f,sy*0.32f,0,0.18f,sy*0.55f,sz+0.06f,edge);
-      e.box(-sx/2+0.05f,sy*0.32f,0,0.18f,sy*0.55f,sz+0.06f,edge);
-      e.tex="none";
-      bool soil = main.r > main.g;  // brown unlocked bed
-      if (soil)
-        for (int i=-1;i<=1;i++)
-          e.box(0,sy/2+0.03f,i*sz*0.28f,sx*0.86f,0.06f,sz*0.13f,hexCol(0x5f3a1c));
-      else {  // locked: weeds like Capacitor drawGrow
-        const float off[5][2]={{0,0},{-0.38f,-0.38f},{0.38f,-0.38f},{-0.38f,0.38f},{0.38f,0.38f}};
-        for (auto& of:off)
-          e.cone(of[0]*sx,sy/2+0.18f,of[1]*sz,0.14f,0.14f,0.36f,hexCol(0x65a30d),6);
-      }
-    } else if (t == "sign") {
-      e.tex="wood";
-      float pr=std::min(sx,sz)*0.16f+0.03f;
-      e.cyl(0,-sy*0.24f,0,pr,pr,sy*0.52f,hexCol(0x7c4a21),10);
-      e.box(0,sy*0.24f,0,sx,sy*0.52f,std::max(0.07f,sz*0.6f),main);
-      e.tex="none";
-      float pz=std::max(0.07f,sz*0.6f)/2+0.02f;
-      e.box(0,sy*0.24f,pz,sx*0.88f,sy*0.44f,0.04f,hexCol(0xfef3c7));
-      e.box(0,sy*0.24f,-pz,sx*0.88f,sy*0.44f,0.04f,hexCol(0xfef3c7));
-    } else if (t == "npc" || t == "enemy") {
-      // Keeper figure: legs, torso in declared colour, arms, head,
-      // hair cap / hat. (Capacitor drawFigure proportions.)
-      e.tex="none";
-      float h=sy, w=sx;
-      Color skin=hexCol(0xf2c49b), pants=hexCol(0x334155);
-      for (int sd:{-1,1}) {
-        e.box(sd*w*0.16f,-h/2+h*0.20f,0,w*0.24f,h*0.40f,w*0.26f,pants);
-        e.box(sd*w*0.16f,-h/2+0.04f,0.03f,w*0.26f,0.08f,w*0.34f,hexCol(0x1f2430));
-        e.box(sd*w*0.42f,-h/2+h*0.58f,0,w*0.18f,h*0.38f,w*0.20f,main);
-        e.sphere(sd*w*0.42f,-h/2+h*0.36f,0,w*0.10f,w*0.10f,w*0.10f,skin,8);
-      }
-      e.box(0,-h/2+h*0.60f,0,w*0.62f,h*0.42f,w*0.36f,main);
-      e.sphere(0,-h/2+h*0.90f,0,w*0.30f,h*0.13f,w*0.30f,skin,12);
-      e.sphere(0,-h/2+h*0.96f,-w*0.05f,w*0.32f,h*0.10f,w*0.32f,hexCol(0x92400e),12);
-      e.cyl(0,-h/2+h*0.99f,0,w*0.36f,w*0.36f,0.05f,main,12);
-    } else if (t == "sphere") {
+    if (o.type == "sphere") {
       float d=std::max({sx,sy,sz});
-      e.sphere(0,0,0,sx/2,sy/2,sz/2,main,d<=0.7f?10:d<=1.5f?12:14);
-    } else if (t == "cone") {
-      e.cone(0,0,0,sx/2,sz/2,sy,main,10);
-    } else if (t == "cylinder") {
-      e.cyl(0,0,0,sx/2,sz/2,sy,main,12);
-    } else if (t == "rock") {
-      e.sphere(0,-sy*0.08f,0,sx*0.52f,sy*0.46f,sz*0.52f,main,11);
-      e.sphere(-sx*0.30f,-sy*0.24f,sz*0.16f,sx*0.32f,sy*0.30f,sz*0.32f,mulCol(main,0.8f),10);
-      e.sphere(sx*0.28f,-sy*0.18f,-sz*0.14f,sx*0.34f,sy*0.34f,sz*0.34f,mulCol(main,1.12f),10);
-    } else if (t == "door") {
-      Color frame=hexCol(0x7c4a21); e.tex="wood";
-      e.box(-sx/2+sx*0.07f,0,0,sx*0.14f,sy,sz,frame);
-      e.box(sx/2-sx*0.07f,0,0,sx*0.14f,sy,sz,frame);
-      e.box(0,sy/2-sy*0.06f,0,sx,sy*0.12f,sz,frame);
-      e.box(0,-sy*0.04f,0,sx*0.76f,sy*0.88f,sz*0.55f,main);
-    } else if (t == "building") {
-      float wallH=sy*0.58f, wallY=-sy/2+wallH/2; e.tex="none";
-      e.box(0,wallY,0,sx,wallH,sz,main);
-      float roofY=-sy/2+wallH+sy*0.15f;
-      e.box(0,roofY,sz*0.26f,sx*1.10f,sy*0.09f,sz*0.58f,hexCol(0x7f1d1d),0.72f);
-      e.box(0,roofY,-sz*0.26f,sx*1.10f,sy*0.09f,sz*0.58f,hexCol(0x991b1b),-0.72f);
-      e.box(0,sy/2-sy*0.04f,0,sx*1.02f,sy*0.10f,sz*0.34f,hexCol(0x7f1d1d));
-      float doorW=sx*0.42f, doorH=wallH*0.86f, doorY=-sy/2+doorH/2;
-      e.box(0,doorY,sz/2+0.04f,doorW,doorH,0.09f,hexCol(0x991b1b));
-      e.box(0,doorY,sz/2+0.10f,0.12f,doorH,0.05f,hexCol(0xffffff));
-      e.cyl(sx*0.68f,-sy*0.06f,-sz*0.10f,sx*0.16f,sx*0.16f,sy*0.88f,hexCol(0xcbd5e1),14);
-      e.cone(sx*0.68f,sy*0.44f,-sz*0.10f,sx*0.19f,sx*0.19f,sy*0.16f,hexCol(0x94a3b8),14);
-    } else if (t == "island") {
-      Color under = o.hasColor2 ? o.color2 : mulCol(main,0.55f);
-      e.box(0,sy/2-0.13f,0,sx,0.28f,sz,main);
-      e.tex="none";
-      e.box(0,sy/2-0.36f,0,sx*1.015f,0.18f,sz*1.015f,mulCol(under,0.72f));
-      e.cyl(0,sy/2-0.72f,0,sx*0.47f,sz*0.47f,0.55f,under,10);
-      e.cyl(0,sy/2-1.18f,0,sx*0.38f,sz*0.38f,0.5f,mulCol(under,0.85f),10);
-      e.cone(0,(sy/2-1.42f-sy/2)/2+0,0,sx*0.36f,sz*0.36f,sy-1.42f,mulCol(under,0.72f),10);
-    } else if (t == "cloud") {
-      e.sphere(0,0,0,sx*0.42f,sy*0.42f,sz*0.42f,main,11);
-      e.sphere(-sx*0.34f,-sy*0.10f,sz*0.08f,sx*0.30f,sy*0.34f,sz*0.34f,mulCol(main,0.94f),10);
-      e.sphere(sx*0.34f,-sy*0.08f,-sz*0.06f,sx*0.32f,sy*0.36f,sz*0.36f,main,10);
-    } else if (t == "ladder") {
-      e.box(-sx/2+0.07f,0,0,0.14f,sy,sz,main);
-      e.box(sx/2-0.07f,0,0,0.14f,sy,sz,main);
-      int rungs=std::max(2,int(sy/0.55f));
-      for (int i=0;i<rungs;i++)
-        e.box(0,-sy/2+(i+0.5f)*sy/rungs,0,sx-0.1f,0.11f,sz*0.8f,
-              o.hasColor2?o.color2:hexCol(0xf59e0b));
-    } else if (t == "spring") {
-      e.cyl(0,-sy/2+0.10f,0,sx/2,sz/2,0.20f,hexCol(0x334155),14);
-      e.cyl(0,-sy/2+0.32f,0,sx*0.30f,sz*0.30f,0.26f,hexCol(0x94a3b8),10);
-      e.cyl(0,sy/2-0.11f,0,sx/2,sz/2,0.22f,main,14);
-    } else if (t == "spike") {
-      e.box(0,-sy/2+0.09f,0,sx,0.18f,sz,o.hasColor2?o.color2:hexCol(0x334155));
-      int nx=std::max(1,int(std::round(sx/0.55f))), nz=std::max(1,int(std::round(sz/0.55f)));
-      for (int ix=0;ix<nx;ix++) for (int iz=0;iz<nz;iz++)
-        e.cone((ix-(nx-1)/2.f)*(sx/nx),-sy/2+0.18f+(sy-0.18f)/2,
-               (iz-(nz-1)/2.f)*(sz/nz),std::min(0.24f,sx/nx*0.42f),
-               std::min(0.24f,sz/nz*0.42f),sy-0.18f,main,7);
+      e.sphere(0,0,0,sx/2,sy/2,sz/2,o.color,d<=0.7f?10:d<=1.5f?12:14);
+    } else if (o.type == "cone") {
+      e.cone(0,0,0,sx/2,sz/2,sy,o.color,10);
+    } else if (o.type == "cylinder") {
+      e.cyl(0,0,0,sx/2,sz/2,sy,o.color,12);
     } else {
-      e.box(0,0,0,sx,sy,sz,main);  // box / platform / fence / road
+      e.box(0,0,0,sx,sy,sz,o.color);
     }
   }
-  for (auto& [key, idx] : batchIdx) {
-    if (idx.empty()) continue;
-    SceneBatch batch;
-    batch.textureKey = key;
-    batch.firstIndex = std::uint32_t(mesh.indices.size());
-    batch.indexCount = std::uint32_t(idx.size());
-    mesh.indices.insert(mesh.indices.end(), idx.begin(), idx.end());
-    mesh.batches.push_back(std::move(batch));
+  for (auto& [cellKey, cell] : cellBuild) {
+    SceneMesh::Cell out;
+    for (int i = 0; i < 3; i++) { out.min[i] = cell.min[i]; out.max[i] = cell.max[i]; }
+    for (auto& [key, idx] : cell.batchIdx) {
+      if (idx.empty()) continue;
+      SceneBatch batch;
+      batch.textureKey = key;
+      batch.firstIndex = std::uint32_t(mesh.indices.size());
+      batch.indexCount = std::uint32_t(idx.size());
+      mesh.indices.insert(mesh.indices.end(), idx.begin(), idx.end());
+      out.batches.push_back(batch);
+      mesh.batches.push_back(std::move(batch));
+    }
+    if (!out.batches.empty()) mesh.cells.push_back(std::move(out));
   }
   return mesh;
 }
@@ -867,11 +817,13 @@ inline bool cpuSkinAppend(const CharacterMesh& mesh,
 // model Z -> local -X). Without axis map character walked sideways.
 // Height ~1.0, feet y=0. Shipped character height is 1.7 m.
 inline constexpr float kCharacterHeightM = 1.7f;
-inline Mat4 characterModel(Vec3 feetPos, float facingYawRad) {
-  Mat4 axis{};  // columns: X->(0,0,s) Y->(0,s,0) Z->(-s,0,0)
-  axis.m[2] = kCharacterHeightM;
-  axis.m[5] = kCharacterHeightM;
-  axis.m[8] = -kCharacterHeightM;
+inline Mat4 characterModel(Vec3 feetPos, float facingYawRad,
+                           float scale = 1.f) {
+  float s = kCharacterHeightM * std::clamp(scale, 0.5f, 2.5f);
+  Mat4 axis{};
+  axis.m[2] = s;
+  axis.m[5] = s;
+  axis.m[8] = -s;
   axis.m[15] = 1.f;
   return multiply(translate(feetPos.x, feetPos.y, feetPos.z),
                   multiply(rotateY(facingYawRad), axis));
