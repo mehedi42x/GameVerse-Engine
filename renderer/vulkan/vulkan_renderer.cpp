@@ -1438,6 +1438,8 @@ struct SceneGpuState {
   std::array<DynamicBuffer, kFramesInFlight> scene_indices;
   std::array<DynamicBuffer, kFramesInFlight> cpu_char_vertices;
   std::array<DynamicBuffer, kFramesInFlight> cpu_char_indices;
+  std::array<DynamicBuffer, kFramesInFlight> remote_vertices;
+  std::array<DynamicBuffer, kFramesInFlight> remote_indices;
   std::array<DynamicBuffer, kFramesInFlight> bones_ubo;
   DynamicBuffer char_vertices;  // static skinned mesh
   DynamicBuffer char_indices;
@@ -1563,6 +1565,8 @@ void VulkanRenderer::destroySceneGpuObjects() {
     destroyDynamicBuffer(im.device, sg.scene_indices[i]);
     destroyDynamicBuffer(im.device, sg.cpu_char_vertices[i]);
     destroyDynamicBuffer(im.device, sg.cpu_char_indices[i]);
+    destroyDynamicBuffer(im.device, sg.remote_vertices[i]);
+    destroyDynamicBuffer(im.device, sg.remote_indices[i]);
     destroyDynamicBuffer(im.device, sg.bones_ubo[i]);
   }
   destroyDynamicBuffer(im.device, sg.char_vertices);
@@ -2328,6 +2332,33 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
                 frame.cpuCharIndices->data(),
                 frame.cpuCharIndices->size() * sizeof(std::uint32_t));
   }
+  bool draw_remotes = character_set_ && sg.char_uploaded &&
+                      sg.atlas.set != VK_NULL_HANDLE &&
+                      frame.remoteVertices != nullptr &&
+                      frame.remoteIndices != nullptr &&
+                      !frame.remoteIndices->empty();
+  if (draw_remotes) {
+    if (!ensureDynamicBuffer(im.device, im.physical,
+                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                             frame.remoteVertices->size() *
+                                 sizeof(render::SceneVertex),
+                             sg.remote_vertices[slot], error) ||
+        !ensureDynamicBuffer(im.device, im.physical,
+                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                             frame.remoteIndices->size() *
+                                 sizeof(std::uint32_t),
+                             sg.remote_indices[slot], error)) {
+      status_detail_ = "remote character buffer: " + error;
+      return kDrawError;
+    }
+    std::memcpy(sg.remote_vertices[slot].mapped,
+                frame.remoteVertices->data(),
+                frame.remoteVertices->size() *
+                    sizeof(render::SceneVertex));
+    std::memcpy(sg.remote_indices[slot].mapped,
+                frame.remoteIndices->data(),
+                frame.remoteIndices->size() * sizeof(std::uint32_t));
+  }
 
   std::uint32_t image_index = 0;
   VkResult r = vkAcquireNextImageKHR(im.device, im.swapchain, 1000000000ull,
@@ -2396,15 +2427,33 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
                          VK_INDEX_TYPE_UINT32);
     vkCmdPushConstants(cmd, sg.scene_pipeline_layout,
                        VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
-    for (const auto& batch : scene_mesh_.batches) {
+    // Frustum-cull spatial cells: identical visible geometry,
+    // off-screen cells are not vertex-processed at all. (Before:
+    // the whole loaded area -- 100k+ tris on FarmVerse -- was
+    // drawn every frame regardless of camera direction.)
+    const render::Frustum frustum =
+        render::frustumFromViewProj(frame.viewProj);
+    const std::string* boundTex = nullptr;
+    auto drawBatch = [&](const render::SceneBatch& batch) {
       auto it = sg.textures.find(batch.textureKey);
       if (it == sg.textures.end() || it->second.set == VK_NULL_HANDLE)
-        continue;
-      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              sg.scene_pipeline_layout, 0, 1,
-                              &it->second.set, 0, nullptr);
+        return;
+      if (boundTex == nullptr || *boundTex != batch.textureKey) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                sg.scene_pipeline_layout, 0, 1,
+                                &it->second.set, 0, nullptr);
+        boundTex = &batch.textureKey;
+      }
       vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.firstIndex, 0, 0);
       triangles += batch.indexCount / 3;
+    };
+    if (!scene_mesh_.cells.empty()) {
+      for (const auto& cell : scene_mesh_.cells) {
+        if (!render::cellVisible(frustum, cell)) continue;
+        for (const auto& batch : cell.batches) drawBatch(batch);
+      }
+    } else {
+      for (const auto& batch : scene_mesh_.batches) drawBatch(batch);
     }
   }
   if (gpu_skin) {
@@ -2456,6 +2505,27 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
                      0, 0, 0);
     triangles += frame.cpuCharIndices->size() / 3;
   }
+  int remotes_drawn = 0;
+  if (draw_remotes) {
+    // Remote vertices are world-space like the CPU local character:
+    // scene pipeline + character atlas, view-projection push only.
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      sg.scene_pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &sg.remote_vertices[slot].buffer,
+                           &offset);
+    vkCmdBindIndexBuffer(cmd, sg.remote_indices[slot].buffer, 0,
+                         VK_INDEX_TYPE_UINT32);
+    vkCmdPushConstants(cmd, sg.scene_pipeline_layout,
+                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            sg.scene_pipeline_layout, 0, 1, &sg.atlas.set,
+                            0, nullptr);
+    vkCmdDrawIndexed(cmd, std::uint32_t(frame.remoteIndices->size()), 1,
+                     0, 0, 0);
+    triangles += frame.remoteIndices->size() / 3;
+    remotes_drawn = frame.remoteCount;
+  }
   vkCmdEndRenderPass(cmd);
   vkEndCommandBuffer(cmd);
 
@@ -2495,16 +2565,17 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   if (presented_frames_ == 0)
     crash::breadcrumb("drawSceneFrame: first frame presented");
   ++presented_frames_;
-  char buf[256];
+  char buf[320];
   std::snprintf(buf, sizeof(buf),
                 "scene: %zu boxes, %zu texture batches, %zu tris, "
-                "character %s%s",
+                "character %s%s, remotes %d",
                 scene_mesh_.boxes, scene_mesh_.batches.size(), triangles,
                 gpu_skin ? "GPU-skinned"
                          : cpu_skin ? "CPU-skinned" : "not drawn",
                 draw_character && !atlas_is_real_
                     ? " (fallback atlas)"
-                    : "");
+                    : "",
+                remotes_drawn);
   last_scene_status_ = buf;
   return kDrawOk;
 }
