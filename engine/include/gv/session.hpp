@@ -457,6 +457,11 @@ struct DrawBoxItem {
   float rotY = 0;
   bool platform = false;
   std::string texture;  // declared texture name (opaque to the app)
+  std::string type;     // declared object type (renderer design)
+  Color paint{255,255,255,255}, accent{255,255,255,255}, color2{255,255,255,255};
+  bool hasPaint=false, hasAccent=false, hasColor2=false;
+  std::string sign;
+  std::vector<Color> goods;
 };
 struct DrawList {
   std::vector<DrawBoxItem> boxes;  // nearest-first (streaming order)
@@ -758,8 +763,12 @@ class GameSession {
         out.culledByArea++;
         return;
       }
-      out.boxes.push_back(DrawBoxItem{o.pos, o.size, o.color, o.rotY,
-                                      platform, o.texture});
+      DrawBoxItem item{o.pos, o.size, o.color, o.rotY, platform, o.texture};
+      item.type=o.type; item.paint=o.paint; item.accent=o.accent;
+      item.color2=o.color2; item.hasPaint=o.hasPaint;
+      item.hasAccent=o.hasAccent; item.hasColor2=o.hasColor2;
+      item.sign=o.sign; item.goods=o.goods;
+      out.boxes.push_back(std::move(item));
     };
     for (const auto& p : package_.scene.platforms) consider(p, true);
     for (const auto& o : package_.scene.objects) consider(o, false);
