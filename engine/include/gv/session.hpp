@@ -484,6 +484,8 @@ class GameSession {
     camera_.target = headTarget();
     pose_ = prevPose_ = Pose::Idle;
     poseTime_ = 0;
+    animClock_ = 0;
+    speed_ = 0;
     autoRun_ = false;
     sitting_ = lying_ = false;
     prev_ = ControlState{};
@@ -524,6 +526,12 @@ class GameSession {
     return std::min(1.f, float(poseTime_ / 0.18));
   }
   double poseTime() const { return poseTime_; }
+  // Animation clock matched to ground speed (Capacitor gvAnimRate):
+  // walk 4.2 m/s -> rate 3.37, sprint 6 -> 3.90 capped, idle 0.60.
+  // Clip time scales live in gvchar (walk x0.97, run x0.52, ...),
+  // so stride length matches ground speed: no foot-slide.
+  double animTime() const { return animClock_; }
+  float speed() const { return speed_; }
   bool autoRun() const { return autoRun_; }
   bool sitting() const { return sitting_; }
   bool lying() const { return lying_; }
@@ -670,6 +678,14 @@ class GameSession {
     }
 
     const float speed = std::hypot(character_.vel.x, character_.vel.z);
+    speed_ = speed;
+    {
+      float rate;
+      if (lying_ && speed > 0.1f) rate = 1.25f;       // crawl
+      else if (sitting_ && speed > 0.1f) rate = 1.6f;  // crouch-walk
+      else rate = std::min(3.9f, 0.6f + speed * 0.66f);
+      animClock_ += dt * rate;
+    }
     Pose nextPose = !character_.grounded
                 ? Pose::Jump  // airborne: only the jump pose shows
                 : sitting_ ? Pose::Sit
@@ -799,6 +815,8 @@ class GameSession {
   Pose pose_ = Pose::Idle;
   Pose prevPose_ = Pose::Idle;
   double poseTime_ = 0;
+  double animClock_ = 0;
+  float speed_ = 0;
   bool autoRun_ = false, sitting_ = false, lying_ = false;
   ControlState prev_{};
   std::vector<std::string> fired_;
