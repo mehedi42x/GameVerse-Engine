@@ -11,8 +11,10 @@
 // tx,ty,tz in mm, qx,qy,qz,qw in 1/32767). Clips: idle/walk/run/
 // prone/crawl at header fps. Sit is a NEW procedural pose built
 // here (owner order 2026-12-18: old sit clip discarded, it floated
-// at chair height with no chair); jump blends idle + procedural
-// sit. Animation time is the speed-matched anim clock from the
+// at chair height with no chair). Jump is a NEW procedural
+// animation (same order: old jump blend discarded): takeoff crouch
+// + arm swing, rise stretch, apex tuck, fall prepare, land absorb,
+// driven by session JumpAnim (vy/airTime/landTime). Animation time is the speed-matched anim clock from the
 // session (Capacitor gvAnimRate + per-clip scales below), so gait
 // stride matches ground speed exactly.
 //
@@ -200,20 +202,21 @@ class GvChar {
 
   // Bone matrices (column-major 4x4 per joint) for a pose at time t,
   // crossfading from the previous pose like the shipped rig. Jump
-  // blends run+idle (no jump clip). Returns false if not loaded.
+  // is the new procedural phase animation. Returns false if not loaded.
   // animT: speed-matched animation clock (session::animTime), NOT
   // wall seconds. speed: ground m/s for idle/walk/run blending
   // (-1 = nominal speed for the pose, remote players).
   bool samplePose(Pose pose, float animT, Pose prevPose, float blend01,
                   std::vector<std::array<float, 16>>& bonesOut,
-                  float speed = -1.f) const {
+                  float speed = -1.f,
+                  JumpAnim jump = JumpAnim{}) const {
     if (!ok) return false;
     std::vector<std::array<float, 7>> trs(joints);
-    sampleTrs(pose, animT, speed, trs);
+    sampleTrs(pose, animT, speed, trs, jump);
     float b = bounds::clampFinite(blend01, 0.f, 1.f, 1.f);
     if (b < 1.f && prevPose != pose) {
       std::vector<std::array<float, 7>> prev(joints);
-      sampleTrs(prevPose, animT, speed, prev);
+      sampleTrs(prevPose, animT, speed, prev, jump);
       for (int j = 0; j < joints; j++) {
         for (int k = 0; k < 3; k++)
           trs[j][k] = prev[j][k] + (trs[j][k] - prev[j][k]) * b;
@@ -396,6 +399,84 @@ class GvChar {
       }
     }
   }
+
+  void rotateJoint(std::vector<std::array<float, 7>>& trs,
+                   const char* name, float ax, float ay, float az,
+                   float deg) const {
+    int i = jointIndex(name);
+    if (i < 0 || deg == 0.f) return;
+    auto q = axisQuat(ax, ay, az, deg);
+    float x = trs[i][3], y = trs[i][4], z = trs[i][5], w = trs[i][6];
+    trs[i][3] = q[3] * x + q[0] * w + q[1] * z - q[2] * y;
+    trs[i][4] = q[3] * y - q[0] * z + q[1] * w + q[2] * x;
+    trs[i][5] = q[3] * z + q[0] * y - q[1] * x + q[2] * w;
+    trs[i][6] = q[3] * w - q[0] * x - q[1] * y - q[2] * z;
+  }
+  // NEW procedural jump. Model faces +X, up +Y, sides +-Z.
+  // Rotate about Z = swing forward(+)/back(-); about X = raise
+  // sideways (sign mirrored per arm). Keyframe params lerped by
+  // phase so motion is smooth, never a static blend.
+  void proceduralJump(const JumpAnim& j, float animT,
+                      std::vector<std::array<float, 7>>& trs) const {
+    sampleClip("idle", 0.35f, trs);  // clean neutral base
+    struct K { float hips, lean, thighF, shinF, thighB, shinB,
+               armSwing, armRaise, elbow, toe; };
+    //            hips lean thF shF thB shB swing raise elbow toe
+    K crouch{ -0.16f, 18,  55, -75,  40, -65, -55, 10, 25,  20};
+    K launch{  0.03f, -6, -25,  -8, -35, -18, 120, 35, 10, -35};
+    K rise  {  0.02f,  4,  48, -62, -28, -30,  95, 55, 30, -20};
+    K apex  { -0.02f, 10,  62, -80,  25, -70,  35, 85, 45,   5};
+    K fall  {  0.00f, 14,  30, -38,  12, -28, -15, 70, 35,  15};
+    K land  { -0.20f, 26,  68, -92,  52, -82,  55, 25, 20,  10};
+    K stand {  0.00f,  0,   0,   0,   0,   0,   0,  0,  0,   0};
+    auto lerpK = [](const K& a, const K& b, float t) {
+      t = std::clamp(t, 0.f, 1.f);
+      t = t * t * (3 - 2 * t);  // smoothstep
+      K o; float* op = &o.hips;
+      const float* ap = &a.hips; const float* bp = &b.hips;
+      for (int i = 0; i < 10; i++) op[i] = ap[i] + (bp[i] - ap[i]) * t;
+      return o;
+    };
+    K k;
+    if (!j.airborne && j.landTime < 0.24f) {
+      // Land absorb: deep crouch then recover to stand.
+      float t = j.landTime / 0.24f;
+      float depth = std::clamp(0.7f + j.landSpeed * 0.06f, 0.7f, 1.15f);
+      K deep = land; deep.hips *= depth;
+      k = t < 0.35f ? lerpK(fall, deep, t / 0.35f)
+                    : lerpK(deep, stand, (t - 0.35f) / 0.65f);
+    } else if (j.airTime < 0.14f) {
+      k = lerpK(crouch, launch, j.airTime / 0.14f);  // takeoff
+    } else if (j.vy > 1.2f) {
+      k = lerpK(launch, rise, std::clamp((6.57f - j.vy) / 5.4f, 0.f, 1.f));
+    } else if (j.vy > -1.2f) {
+      k = lerpK(rise, apex, 1.f - std::fabs(j.vy) / 1.2f);  // apex tuck
+    } else {
+      k = lerpK(apex, fall, std::clamp((-j.vy - 1.2f) / 4.5f, 0.f, 1.f));
+    }
+    (void)animT;
+    int hips = jointIndex("Hips");
+    if (hips >= 0) trs[hips][1] += k.hips;
+    rotateJoint(trs, "Hips", 0, 0, 1, k.lean * 0.4f);
+    rotateJoint(trs, "Spine", 0, 0, 1, k.lean * 0.35f);
+    rotateJoint(trs, "Chest", 0, 0, 1, k.lean * 0.25f);
+    rotateJoint(trs, "Head", 0, 0, 1, -k.lean * 0.5f);  // eyes forward
+    // Front leg (left) + back leg (right): asymmetric, dynamic.
+    rotateJoint(trs, "LeftUpLeg", 0, 0, 1, k.thighF);
+    rotateJoint(trs, "LeftLeg", 0, 0, 1, k.shinF);
+    rotateJoint(trs, "LeftFoot", 0, 0, 1, k.toe);
+    rotateJoint(trs, "RightUpLeg", 0, 0, 1, k.thighB);
+    rotateJoint(trs, "RightLeg", 0, 0, 1, k.shinB);
+    rotateJoint(trs, "RightFoot", 0, 0, 1, k.toe);
+    // Arms swing up on takeoff, wide for balance in air.
+    rotateJoint(trs, "LeftArm", 0, 0, 1, k.armSwing);
+    rotateJoint(trs, "RightArm", 0, 0, 1, k.armSwing * 0.92f);
+    rotateJoint(trs, "LeftArm", 1, 0, 0, -k.armRaise);
+    rotateJoint(trs, "RightArm", 1, 0, 0, k.armRaise);
+    rotateJoint(trs, "LeftForeArm", 0, 0, 1, k.elbow);
+    rotateJoint(trs, "RightForeArm", 0, 0, 1, k.elbow);
+    normalizeQuats(trs);
+  }
   static void blendInto(std::vector<std::array<float, 7>>& acc,
                         const std::vector<std::array<float, 7>>& src,
                         float weight, bool first) {
@@ -426,15 +507,10 @@ class GvChar {
   // idle animT*1.67, walk animT*0.97, run animT*0.52,
   // prone/crawl animT*0.9; moveW/runW from ground speed.
   void sampleTrs(Pose pose, float animT, float speed,
-                 std::vector<std::array<float, 7>>& trs) const {
+                 std::vector<std::array<float, 7>>& trs,
+                 JumpAnim jump = JumpAnim{}) const {
     if (pose == Pose::Jump) {
-      // Airborne: jump pose only (idle + procedural-sit knees bent).
-      std::vector<std::array<float, 7>> idle(joints), sit(joints);
-      sampleClip("idle", 0.35f, idle);
-      proceduralSit(0.2f, sit);
-      blendInto(trs, idle, 0.62f, true);
-      blendInto(trs, sit, 0.38f, false);
-      normalizeQuats(trs);
+      proceduralJump(jump, animT, trs);
       return;
     }
     if (pose == Pose::Sit) {

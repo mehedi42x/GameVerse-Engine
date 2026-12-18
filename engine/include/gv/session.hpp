@@ -416,13 +416,24 @@ inline const char* poseName(Pose p) {
     case Pose::Idle: return "idle";
     case Pose::Walk: return "walk";
     case Pose::Run: return "run";
-    case Pose::Jump: return "jump";  // pose blend of run+idle (no clip)
+    case Pose::Jump: return "jump";  // NEW procedural jump (gvchar)
     case Pose::Sit: return "sit";
     case Pose::Lie: return "prone";
     case Pose::Crawl: return "crawl";
   }
   return "idle";
 }
+
+// NEW procedural jump animation state (owner order 2026-12-18:
+// old jump blend discarded). Phases: takeoff -> rise -> apex ->
+// fall -> land, driven by real vertical velocity + timers.
+struct JumpAnim {
+  float vy = 0;        // vertical velocity m/s
+  float airTime = 0;   // seconds airborne
+  float landTime = 9;  // seconds since landing (9 = none)
+  float landSpeed = 0; // downward speed at touchdown
+  bool airborne = false;
+};
 
 struct QualitySettings {
   // Never auto-lowered: tiers only change streaming radii, detail
@@ -532,6 +543,7 @@ class GameSession {
   // so stride length matches ground speed: no foot-slide.
   double animTime() const { return animClock_; }
   float speed() const { return speed_; }
+  JumpAnim jumpAnim() const { return jumpAnim_; }
   bool autoRun() const { return autoRun_; }
   bool sitting() const { return sitting_; }
   bool lying() const { return lying_; }
@@ -647,6 +659,8 @@ class GameSession {
     if (wish.length() > 0.01f)
       facingYaw_ = std::atan2(wish.x, wish.z);
 
+    const bool wasGrounded = character_.grounded;
+    const float prevVy = character_.vel.y;
     const float groundY = package_.scene.voidY - 100.f;
     CharacterController::step(character_, wish, sprint,
                               jumpPressed && !sitting_, dt, solids_,
@@ -677,6 +691,22 @@ class GameSession {
       }
     }
 
+    // Jump phase tracking for the procedural animation.
+    jumpAnim_.vy = character_.vel.y;
+    jumpAnim_.airborne = !character_.grounded;
+    if (!character_.grounded) {
+      if (wasGrounded) jumpAnim_.airTime = 0;  // takeoff
+      jumpAnim_.airTime += dt;
+      jumpAnim_.landTime = 9;
+    } else {
+      if (!wasGrounded && jumpAnim_.airTime > 0.05f) {
+        jumpAnim_.landTime = 0;  // touchdown
+        jumpAnim_.landSpeed = std::fabs(prevVy);
+      } else if (jumpAnim_.landTime < 9) {
+        jumpAnim_.landTime += dt;
+      }
+      jumpAnim_.airTime = 0;
+    }
     const float speed = std::hypot(character_.vel.x, character_.vel.z);
     speed_ = speed;
     {
@@ -686,8 +716,8 @@ class GameSession {
       else rate = std::min(3.9f, 0.6f + speed * 0.66f);
       animClock_ += dt * rate;
     }
-    Pose nextPose = !character_.grounded
-                ? Pose::Jump  // airborne: only the jump pose shows
+    Pose nextPose = (!character_.grounded || jumpAnim_.landTime < 0.24f)
+                ? Pose::Jump  // airborne + landing absorb: jump anim only
                 : sitting_ ? Pose::Sit
                 : lying_ ? (speed > 0.2f ? Pose::Crawl : Pose::Lie)
                 : speed > 5.f ? Pose::Run
@@ -817,6 +847,7 @@ class GameSession {
   double poseTime_ = 0;
   double animClock_ = 0;
   float speed_ = 0;
+  JumpAnim jumpAnim_{};
   bool autoRun_ = false, sitting_ = false, lying_ = false;
   ControlState prev_{};
   std::vector<std::string> fired_;
