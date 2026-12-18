@@ -147,3 +147,24 @@ int main() {
               failures);
   return failures ? 1 : 0;
 }
+// Platform controls: desktop has no touch buttons, WASD/Space/Shift map
+// to the same ControlState, declared extra-button keys are reported.
+#include "gv/desktop/controls.hpp"
+namespace {
+int platformControlsTest() {
+  using namespace gv::desktop;
+  auto prof = DesktopControls::profile();
+  if (prof.showTouchControls || prof.showExtraTouchButtons) return 1;
+  if (!gv::session::profileFor(gv::session::InputPlatform::Touch).showTouchControls) return 2;
+  DesktopControls dc; std::vector<std::string> extra;
+  WindowEvent w{}; w.type=WindowEventType::KeyDown; w.key=Key::W;
+  WindowEvent sp{}; sp.type=WindowEventType::KeyDown; sp.key=Key::Space;
+  WindowEvent f{}; f.type=WindowEventType::KeyDown; f.key=Key::F;
+  dc.applyEvents({w,sp,f}, extra);
+  auto c = dc.controls();
+  if (!(c.joystickY>0.7f && c.jump)) return 3;
+  if (extra.size()!=1 || extra[0]!="F") return 4;
+  return 0;
+}
+struct PlatformControlsRun { PlatformControlsRun(){ if(int r=platformControlsTest()) std::exit(90+r);} } platformControlsRun;
+}  // namespace

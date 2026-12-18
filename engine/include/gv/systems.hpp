@@ -135,7 +135,7 @@ class Profiler {
     Profiler& p;
     std::string n;
     std::chrono::steady_clock::time_point t0;
-    Scope(Profiler& p_, std::string n_)
+    Scope(Profiler& p_, const std::string& n_)
         : p(p_), n(n_.substr(0, 64)), t0(std::chrono::steady_clock::now()) {}
     ~Scope() {
       if (!p.tot_.count(n) && p.tot_.size() >= bounds::kMaxProfilerNames)

@@ -12,7 +12,7 @@
 
 namespace gv::bounds {
 
-// Hard ceilings. Sized generously above shipped content (large shipped scenes
+// Hard ceilings. Sized generously above shipped content (Sky Parkour
 // ~1,400 platforms, FarmVerse scene JSON ~350 KiB) so legitimate games
 // never hit them, while a hostile package cannot exhaust memory/CPU.
 inline constexpr std::size_t kMaxEntities = 65536;

@@ -68,7 +68,7 @@ enum class SandboxViolation {
 
 class SandboxBudget {
  public:
-  explicit SandboxBudget(SandboxLimits limits = {})
+  explicit SandboxBudget(const SandboxLimits& limits = {})
       : limits_(clampSandboxLimits(limits)) {}
 
   const SandboxLimits& limits() const { return limits_; }

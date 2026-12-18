@@ -9,6 +9,15 @@ what the package declares — like an operating system runs installed apps.
 Any genre is a package, not an engine change: open-world, survival,
 fighting, shooting, racing, farming, parkour, RPG, puzzle…
 
+
+> **Source of truth (cutover done):** the split `GameVerse-*` repos are
+> the source for their areas; deploy sources were repointed to them
+> (verified 2026-12-17). The main `Gameverse` repo holds only
+> docs/games/packages/scripts (pre-split tree at tag `monorepo-final`)
+> and is not the live runtime or shipping source. Local edits in this
+> checkout are not uploaded or deployed until the owner approves a
+> publish; production deployment always needs that explicit approval.
+
 ## Modules (build only what you need)
 
 | Module | Path | CMake switch | What it does |
@@ -75,7 +84,8 @@ need a newer engine. See `docs/VERSIONING.md` and `CHANGELOG.md`.
 
 ## Status / honest limits
 
-Extracted from the GameVerse app repo (2026-12-17). Desktop tests pass
+Extracted from the GameVerse app repo (2026-12-17); cutover is done
+and this split repo is the engine source (see banner above). Desktop tests pass
 (see CHANGELOG). Vulkan/AAudio paths are compile-verified in CI and
 need on-device verification per release. Sandbox execution is bounded
 bytecode/WASM validation, not arbitrary native code — by design.

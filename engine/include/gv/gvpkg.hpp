@@ -137,6 +137,13 @@ inline Package parse(std::span<const std::uint8_t> b) {
   if (detail::u16(b, 8) != kFormatVersion) return fail("unsupported formatVersion");
   if (detail::u16(b, 10) != kHeaderSize) return fail("bad header size");
   pkg.flags = detail::u32(b, 12);
+  // Format v2.0: only bit1 (declarations) is defined. Bit0 claims a
+  // signature section, which is reserved/unused and never verified
+  // here -- fail closed instead of accepting an unverified claim.
+  // Authenticity is the server-published manifest Ed25519 signature.
+  if (pkg.flags & ~std::uint32_t{0b10}) {
+    return fail("unsupported header flags (signature section reserved in v2.0)");
+  }
   const std::uint32_t sectionCount = detail::u32(b, 16);
   const std::uint64_t totalSize = detail::u64(b, 24);
   const std::uint64_t tableOffset = detail::u64(b, 32);
@@ -159,6 +166,12 @@ inline Package parse(std::span<const std::uint8_t> b) {
   for (std::uint32_t i = 0; i < sectionCount; ++i) {
     const std::size_t at = static_cast<std::size_t>(tableOffset) + i * kSectionEntrySize;
     const auto type = static_cast<SectionType>(detail::u32(b, at));
+    if (type != SectionType::Manifest && type != SectionType::Declarations &&
+        type != SectionType::Index && type != SectionType::Assets) {
+      // Includes Signature (5, reserved/unverified in v2.0) and any
+      // unknown/future section type: fail closed.
+      return fail("unsupported section type (signature reserved in v2.0)");
+    }
     const std::uint64_t offset = detail::u64(b, at + 8);
     const std::uint64_t length = detail::u64(b, at + 16);
     if (pkg.find(type)) return fail("duplicate section type");

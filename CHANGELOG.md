@@ -3,6 +3,23 @@
 Per-module entries; tag `<module>/v<version>` (see docs/VERSIONING.md).
 
 ## Unreleased
+- Production-readiness audit (local): gvpkg reader rejects a claimed
+  reserved signature section/unknown sections (fail closed, synced
+  with SDK/Android copies). Win32/Cocoa window backends remain honest
+  Unavailable stubs (X11 real; Vulkan surface path exists for
+  Win32/Metal) — implementing them needs Windows/macOS build+device
+  verification, not done here.
+- README cutover status corrected (split repos are source).
+- renderer-vulkan — textured scene path (descriptor sets, sRGB
+  texture upload + mip chains, batched merged-box mesh) and
+  GPU-skinned (bone UBO, 64 joints) / CPU-skinned protected
+  Boy/Girl character rendering; scene/skinned SPIR-V shaders.
+  Headless-verified only; device test pending. See
+  docs/NATIVE_RENDER_KERNEL.md.
+- runtime-kernel/v0.1.0, runtime-save/v0.1.0 — declared
+  scene.runtime execution (variables/formulas/zones/events/input
+  actions/quests/instructions) and declared-field CRC-checked
+  save/restore. Session + .gvchar headers synced from Gameverse.
 - platform-desktop/v0.1.0 — Desktop host alongside Android: window
   abstraction (real X11 backend, headless null window, honest
   Win32/Cocoa Unavailable stubs), keyboard/mouse -> runtime input,

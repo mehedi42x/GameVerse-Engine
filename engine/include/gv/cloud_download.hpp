@@ -37,7 +37,9 @@ struct RemoteManifest {
   std::string entryScene;
   std::uint64_t packageSize = 0;
   std::string contentHashHex;  // SHA-256 of the exact package bytes
-  std::string signatureHex;    // server signature over contentHash, may be empty
+  std::string signatureHex;    // legacy HMAC over contentHash, may be empty
+  std::string signatureEd25519Hex;  // 64-byte Ed25519 signature over lowercase contentHash hex, hex encoded
+  std::string signaturePublicKeyHex;  // server-advertised key; trusted only if pinned below
   std::string downloadUrl;     // relative to API base, or absolute https
   int formatVersion = 1;       // 1 = legacy scene JSON, 2 = native .gvpkg
 };
@@ -68,6 +70,81 @@ struct Result {
   std::string error;
   std::optional<InstalledPackage> installed;
 };
+
+enum class SignaturePolicy { Required, Optional };
+
+// Ed25519 verification supplied by the platform (no crypto dependency in
+// the engine). Implementations must verify the signature over the exact
+// lowercase hex content-hash string, matching backend package-verify.ts.
+struct ISignatureVerifier {
+  virtual ~ISignatureVerifier() = default;
+  virtual bool verifyEd25519(const std::string& publicKeyHex,
+                             const std::string& contentHashHex,
+                             const std::string& signatureHex) = 0;
+};
+
+struct SignatureTrust {
+  SignaturePolicy policy = SignaturePolicy::Required;
+  // Pinned raw Ed25519 public keys (64 hex chars). Empty in Required mode
+  // fails closed; a server-advertised key is never trusted by itself.
+  std::vector<std::string> pinnedPublicKeysHex;
+  ISignatureVerifier* verifier = nullptr;
+};
+
+inline bool isHex(const std::string& s, std::size_t chars) {
+  if (s.size() != chars) return false;
+  for (char c : s) {
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                    (c >= 'A' && c <= 'F');
+    if (!ok) return false;
+  }
+  return true;
+}
+
+inline std::string lowerHex(std::string s) {
+  for (char& c : s) if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+  return s;
+}
+
+// Fail-closed authenticity gate. Optional mode still rejects malformed or
+// unpinned signatures when one is presented; it only tolerates absence.
+inline bool verifyManifestSignature(const RemoteManifest& manifest,
+                                    const SignatureTrust& trust,
+                                    std::string& error) {
+  const bool present = !manifest.signatureEd25519Hex.empty() ||
+                       !manifest.signaturePublicKeyHex.empty();
+  if (!present) {
+    if (trust.policy == SignaturePolicy::Required) {
+      error = "package signature required but manifest is unsigned";
+      return false;
+    }
+    return true;
+  }
+  if (!isHex(manifest.signatureEd25519Hex, 128) ||
+      !isHex(manifest.signaturePublicKeyHex, 64)) {
+    error = "package Ed25519 signature malformed";
+    return false;
+  }
+  const std::string advertised = lowerHex(manifest.signaturePublicKeyHex);
+  bool pinned = false;
+  for (const auto& key : trust.pinnedPublicKeysHex) {
+    if (isHex(key, 64) && lowerHex(key) == advertised) pinned = true;
+  }
+  if (!pinned) {
+    error = "package signing key is not pinned";
+    return false;
+  }
+  if (!trust.verifier) {
+    error = "package signature verifier unavailable";
+    return false;
+  }
+  if (!trust.verifier->verifyEd25519(advertised, lowerHex(manifest.contentHashHex),
+                                     lowerHex(manifest.signatureEd25519Hex))) {
+    error = "package Ed25519 signature invalid";
+    return false;
+  }
+  return true;
+}
 
 // SHA-256 supplied by the platform (no crypto dependency in the engine).
 struct IHash {
@@ -160,8 +237,9 @@ inline bool verifyNativePackage(std::span<const std::uint8_t> bytes, IHash& hash
 
 class CloudPackageClient {
  public:
-  CloudPackageClient(ITransport& transport, IPackageStore& store, IHash& hash)
-      : transport_(transport), store_(store), hash_(hash) {}
+  CloudPackageClient(ITransport& transport, IPackageStore& store, IHash& hash,
+                     SignatureTrust trust = {})
+      : transport_(transport), store_(store), hash_(hash), trust_(std::move(trust)) {}
 
   // Formats this client can install, best first. Sent as negotiation
   // metadata; a server that only has v1 keeps serving v1.
@@ -179,6 +257,10 @@ class CloudPackageClient {
     // Fail closed: no verifiable hash, no install. Ever.
     if (!isHex64(manifest.contentHashHex)) {
       return fail("manifest has no verifiable content hash");
+    }
+    {
+      std::string sigError;
+      if (!verifyManifestSignature(manifest, trust_, sigError)) return fail(sigError);
     }
     if (auto cur = store_.current(manifest.gameId);
         cur && cur->version == manifest.packageVersion &&
@@ -271,6 +353,7 @@ class CloudPackageClient {
   ITransport& transport_;
   IPackageStore& store_;
   IHash& hash_;
+  SignatureTrust trust_;
 };
 
 }  // namespace gv::cloud

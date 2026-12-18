@@ -50,12 +50,15 @@ gv_runtime_module(input       0.1.0 SOURCES src/input.cpp       DEPS gv_runtime_
 gv_runtime_module(asset       0.1.0 SOURCES src/asset_manager.cpp
                                     DEPS gv_runtime_core gv_runtime_package)
 gv_runtime_module(multiplayer 0.1.0 SOURCES src/multiplayer.cpp DEPS gv_runtime_core)
+gv_runtime_module(kernel      0.1.0 SOURCES src/kernel.cpp      DEPS gv_runtime_core)
+gv_runtime_module(save        0.1.0 SOURCES src/save.cpp        DEPS gv_runtime_core gv_runtime_kernel)
 gv_runtime_module(facade      0.1.0 SOURCES src/runtime.cpp
                                     DEPS gv_runtime_core gv_runtime_memory
                                          gv_runtime_sandbox gv_runtime_package
                                          gv_runtime_physics gv_runtime_audio
                                          gv_runtime_animation gv_runtime_input
-                                         gv_runtime_asset gv_runtime_multiplayer)
+                                         gv_runtime_asset gv_runtime_multiplayer
+                                         gv_runtime_kernel gv_runtime_save)
 
 # Umbrella target for hosts that want everything (back-compat name).
 add_library(gv_runtime INTERFACE)
@@ -73,4 +76,7 @@ if(GV_RUNTIME_TESTS)
     target_compile_options(gv_runtime_tests PRIVATE -Wall -Wextra -Wpedantic)
   endif()
   add_test(NAME gv_runtime_tests COMMAND gv_runtime_tests)
+  add_executable(gv_kernel_save_tests tests/kernel_save_test.cpp)
+  target_link_libraries(gv_kernel_save_tests PRIVATE gv_runtime)
+  add_test(NAME gv_kernel_save_tests COMMAND gv_kernel_save_tests)
 endif()

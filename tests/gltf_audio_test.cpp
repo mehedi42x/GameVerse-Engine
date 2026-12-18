@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -19,10 +20,14 @@
 
 using namespace gv;
 static int g_checks = 0;
-#define CHECK(cond)        \
-  do {                     \
-    ++g_checks;            \
-    assert(cond);          \
+#define CHECK(cond)                                                     \
+  do {                                                                  \
+    ++g_checks;                                                         \
+    if (!(cond)) {                                                      \
+      std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__,        \
+                   __LINE__, #cond);                                    \
+      std::abort();                                                     \
+    }                                                                   \
   } while (0)
 static bool near(float a, float b, float eps = 1e-4f) {
   return std::fabs(a - b) <= eps;
@@ -183,7 +188,7 @@ static std::vector<std::uint8_t> withJson(
 static std::string replaceOnce(std::string s, const std::string& from,
                                const std::string& to) {
   std::size_t p = s.find(from);
-  assert(p != std::string::npos);
+  CHECK(p != std::string::npos);
   return s.replace(p, from.size(), to);
 }
 

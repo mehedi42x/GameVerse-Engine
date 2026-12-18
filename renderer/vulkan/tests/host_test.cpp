@@ -182,6 +182,41 @@ int main() {
   check_module(kMvpFragmentSpirv,
                sizeof(kMvpFragmentSpirv) / sizeof(std::uint32_t),
                "fragment SPIR-V structure");
+  check_module(kSceneVertexSpirv,
+               sizeof(kSceneVertexSpirv) / sizeof(std::uint32_t),
+               "scene vertex SPIR-V structure");
+  check_module(kSkinnedVertexSpirv,
+               sizeof(kSkinnedVertexSpirv) / sizeof(std::uint32_t),
+               "skinned vertex SPIR-V structure");
+  check_module(kSceneFragmentSpirv,
+               sizeof(kSceneFragmentSpirv) / sizeof(std::uint32_t),
+               "scene fragment SPIR-V structure");
+  // Descriptor decorations: texture set0/binding0 in the fragment
+  // shader, bones set0/binding1 in the skinned vertex shader.
+  // OpDecorate=71, DescriptorSet=34, Binding=33.
+  auto has_decorate = [](const std::uint32_t* words, std::size_t count,
+                         std::uint32_t decoration, std::uint32_t value) {
+    for (std::size_t i = 5; i < count;) {
+      std::size_t wc = words[i] >> 16;
+      if ((words[i] & 0xFFFFu) == 71 && wc == 4 &&
+          words[i + 2] == decoration && words[i + 3] == value)
+        return true;
+      i += wc;
+    }
+    return false;
+  };
+  check(has_decorate(kSceneFragmentSpirv,
+                     sizeof(kSceneFragmentSpirv) / sizeof(std::uint32_t),
+                     33, 0),
+        "scene frag texture binding 0");
+  check(has_decorate(kSkinnedVertexSpirv,
+                     sizeof(kSkinnedVertexSpirv) / sizeof(std::uint32_t),
+                     33, 1),
+        "skinned vert bones binding 1");
+  check(has_decorate(kSkinnedVertexSpirv,
+                     sizeof(kSkinnedVertexSpirv) / sizeof(std::uint32_t),
+                     34, 0),
+        "skinned vert descriptor set 0");
 
   if (failures == 0) std::printf("all host tests passed\n");
   return failures == 0 ? 0 : 1;

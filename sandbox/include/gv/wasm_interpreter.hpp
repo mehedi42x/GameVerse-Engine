@@ -193,7 +193,10 @@ struct Reader {
       value |= static_cast<std::int64_t>(b & 0x7F) << shift;
       shift += 7;
       if (!(b & 0x80)) {
-        if (shift < 64 && (b & 0x40)) value |= -(std::int64_t{1} << shift);
+        if (shift < 64 && (b & 0x40))
+          value = static_cast<std::int64_t>(
+              static_cast<std::uint64_t>(value) |
+              (~std::uint64_t{0} << shift));  // sign-extend, unsigned shift
         if (value < std::numeric_limits<std::int32_t>::min() ||
             value > std::numeric_limits<std::int32_t>::max())
           return false;
@@ -251,7 +254,7 @@ class Interpreter {
   // Validate (existing gate first) + pre-decode + instantiate.
   // Fail-closed: a failed load clears any previously loaded module.
   WasmStatus load(const std::uint8_t* data, std::size_t size,
-                  const ModuleManifest& manifest, Limits limits_in = {}) {
+                  const ModuleManifest& manifest, const Limits& limits_in = {}) {
     clear();
     limits_ = clampLimits(limits_in);
     declared_capabilities_ = manifest.declared_capabilities;
@@ -862,7 +865,8 @@ inline std::int32_t Interpreter::execute(std::uint32_t func_index,
   };
 
   std::uint32_t pc = 0;
-  while (pc < fn.code.size()) {
+  while (true) {
+    if (pc >= fn.code.size()) break;  // jump past end = return
     if (!fuel_.consume(1))
       throw detail::Trap{WasmStatus::OutOfFuel, "out of fuel"};
     const detail::Instr& in = fn.code[pc];

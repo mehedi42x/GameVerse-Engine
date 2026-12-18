@@ -11,6 +11,8 @@
 #include "gv/runtime/audio.hpp"
 #include "gv/runtime/core.hpp"
 #include "gv/runtime/input.hpp"
+#include "gv/runtime/kernel.hpp"
+#include "gv/runtime/save.hpp"
 #include "gv/runtime/memory_arena.hpp"
 #include "gv/runtime/multiplayer.hpp"
 #include "gv/runtime/physics.hpp"
@@ -56,6 +58,7 @@ class Runtime {
   AssetManager& assets() { return assets_; }
   MultiplayerClient& multiplayer() { return multiplayer_; }
   SandboxBudget& sandbox() { return sandbox_; }
+  Kernel& kernel() { return kernel_; }
   NullAudioBackend& nullAudioBackend() { return nullAudio_; }
   std::uint64_t simTimeMs() const {
     return static_cast<std::uint64_t>(clock_.simulatedSeconds() * 1000.0);
@@ -74,6 +77,7 @@ class Runtime {
   AssetManager assets_;
   MultiplayerClient multiplayer_;
   SandboxBudget sandbox_;
+  Kernel kernel_;
 };
 
 }  // namespace gv::runtime

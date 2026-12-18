@@ -102,12 +102,12 @@ bool Package::verifyAllCrc() const {
 }
 
 Result<Package> loadPackage(std::span<const std::byte> bytes,
-                            PackageLimits limits, bool verifyCrc) {
+                            const PackageLimits& limits, bool verifyCrc) {
   return loadPackage(std::vector<std::byte>(bytes.begin(), bytes.end()), limits,
                      verifyCrc);
 }
 
-Result<Package> loadPackage(std::vector<std::byte> bytes, PackageLimits limits,
+Result<Package> loadPackage(std::vector<std::byte> bytes, const PackageLimits& limits,
                             bool verifyCrc) {
   auto bad = [](const char* msg) {
     return failAs<Package>(ErrorCode::CorruptData, msg);
@@ -190,7 +190,7 @@ Status PackageWriter::add(std::string name, EntryKind kind,
   return {};
 }
 
-Result<std::vector<std::byte>> PackageWriter::build(PackageLimits limits) const {
+Result<std::vector<std::byte>> PackageWriter::build(const PackageLimits& limits) const {
   if (items_.size() > limits.maxEntries)
     return failAs<std::vector<std::byte>>(ErrorCode::CapacityExceeded,
                                           "too many entries");

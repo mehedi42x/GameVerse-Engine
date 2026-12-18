@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <vector>
 
 #include "crash_capture.hpp"
@@ -32,6 +34,16 @@ namespace gv::host {
 namespace {
 
 constexpr int kFramesInFlight = 2;
+
+// Per-frame waits are bounded well below the old 1 s: a frame slot
+// still busy after 100 ms (~6 vsyncs) is a dropped frame, not a
+// reason to freeze the UI thread. Timeout returns kDrawNotReady and
+// the next Choreographer tick retries the same slot; nothing was
+// reset or acquired, so pacing/state stay consistent. Synchronous
+// vkDeviceWaitIdle/vkQueueWaitIdle remain only where object lifetime
+// requires them (swapchain/scene teardown, resize, one-shot staging
+// uploads) -- never per presented frame.
+constexpr std::uint64_t kFrameWaitTimeoutNs = 100'000'000ull;  // 100 ms
 
 struct Vertex {
   float position[3];
@@ -169,6 +181,9 @@ struct VulkanRenderer::Impl {
   VkRenderPass render_pass = VK_NULL_HANDLE;
   VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
+  // Shared by MVP + scene pipelines; disk-persisted via
+  // setPipelineCachePath() so shader compiles survive launches.
+  VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
   VkCommandPool command_pool = VK_NULL_HANDLE;
   std::array<VkCommandBuffer, kFramesInFlight> command_buffers{};
   std::array<VkSemaphore, kFramesInFlight> image_available{};
@@ -176,6 +191,11 @@ struct VulkanRenderer::Impl {
   // be waiting on the semaphore after the frame slot is reused.
   std::vector<VkSemaphore> render_finished;
   std::array<VkFence, kFramesInFlight> in_flight{};
+  // True while a submitted batch may still signal in_flight[i].
+  // The fence is reset only immediately before vkQueueSubmit (after
+  // recording succeeds), so a failed frame never leaves an
+  // unsignaled fence the next wait would hang/timeout on forever.
+  std::array<bool, kFramesInFlight> fence_pending{};
   bool frame_sync_ready = false;
   std::size_t frame_index = 0;
 
@@ -187,11 +207,19 @@ struct VulkanRenderer::Impl {
   int requested_width = 0;
   int requested_height = 0;
   bool swapchain_dirty = false;
+  // Indirect-draw device features (queried + enabled at device
+  // creation). vkCmdDrawIndexedIndirect with drawCount > 1 needs
+  // multiDrawIndirect, and a nonzero firstInstance in an indirect
+  // command needs drawIndirectFirstInstance; using either without
+  // enabling the feature is undefined behaviour and Mali drops
+  // the draws (map invisible). Fallbacks in the draw loop cover
+  // devices without them.
+  bool multi_draw_indirect = false;
+  bool draw_indirect_first_instance = false;
 
   // Scene path GPU objects (defined below; owned, freed in
   // destroySceneGpuObjects/shutdown).
   SceneGpuState* scene_gpu = nullptr;
-  int scene_dirty_slots = 0;  // slots still holding the old mesh
   std::array<VkDescriptorSet, kFramesInFlight> skinned_sets{};
 };
 
@@ -269,7 +297,9 @@ bool createHostBuffer(VkDevice device, VkPhysicalDevice physical,
 void VulkanRenderer::destroySwapchainObjects() {
   Impl& im = *impl_;
   if (im.device == VK_NULL_HANDLE) return;
-  vkDeviceWaitIdle(im.device);
+  // On a lost device waitIdle can hang in some drivers; the objects
+  // are dead anyway, destruction is still required and safe.
+  if (!device_lost_) vkDeviceWaitIdle(im.device);
   for (VkFramebuffer fb : im.framebuffers)
     vkDestroyFramebuffer(im.device, fb, nullptr);
   im.framebuffers.clear();
@@ -313,6 +343,11 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
     state_ = state;
     status_detail_ = reason;
     GV_LOGE("attach failed: %s", reason.c_str());
+    if (reason.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
+      // Do not keep a dead device for the next attach to reuse.
+      device_lost_ = true;
+      teardownDeviceObjects();
+    }
     detach();
     return false;
   };
@@ -466,12 +501,24 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
       add_queue(im.present_family);
 
     const char* device_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    // Enable only the indirect-draw features the scene draw loop
+    // uses, and only when the device supports them (see Impl).
+    VkPhysicalDeviceFeatures supported{};
+    vkGetPhysicalDeviceFeatures(im.physical, &supported);
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.multiDrawIndirect = supported.multiDrawIndirect;
+    enabled.drawIndirectFirstInstance =
+        supported.drawIndirectFirstInstance;
+    im.multi_draw_indirect = supported.multiDrawIndirect == VK_TRUE;
+    im.draw_indirect_first_instance =
+        supported.drawIndirectFirstInstance == VK_TRUE;
     VkDeviceCreateInfo device_info{};
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = queue_info_count;
     device_info.pQueueCreateInfos = queue_infos.data();
     device_info.enabledExtensionCount = 1;
     device_info.ppEnabledExtensionNames = device_exts;
+    device_info.pEnabledFeatures = &enabled;
     VkResult r =
         vkCreateDevice(im.physical, &device_info, nullptr, &im.device);
     if (r != VK_SUCCESS)
@@ -483,6 +530,8 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
 
   if (im.depth_format == VK_FORMAT_UNDEFINED) {
     // Depth format: first supported of the usual candidates.
+    // D32 (no stencil) first: D24_S8 forces stencil tile traffic on
+    // Mali and measured slower on device; stencil is unused.
     for (VkFormat candidate :
          {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT,
           VK_FORMAT_D16_UNORM}) {
@@ -517,6 +566,8 @@ bool VulkanRenderer::attach(ANativeWindow* window) {
 
   state_ = State::Ready;
   status_detail_.clear();
+  device_lost_ = false;
+  device_lost_recoveries_ = 0;
   GV_LOGI("Vulkan ready: %s %ux%u", im.device_name.c_str(),
           im.extent.width, im.extent.height);
   return true;
@@ -553,6 +604,116 @@ void VulkanRenderer::enterCpuFallback(const std::string& reason) {
   status_detail_ = reason;
 }
 
+void VulkanRenderer::teardownDeviceObjects() {
+  Impl& im = *impl_;
+  if (im.device == VK_NULL_HANDLE) return;
+  // Window is kept: recovery re-attaches to the same surface.
+  // destroy* skip vkDeviceWaitIdle while device_lost_ is set.
+  destroySceneGpuObjects();
+  destroySwapchainObjects();
+  if (im.surface != VK_NULL_HANDLE && im.instance != VK_NULL_HANDLE) {
+    vkDestroySurfaceKHR(im.instance, im.surface, nullptr);
+    im.surface = VK_NULL_HANDLE;
+  }
+  for (int i = 0; i < kFramesInFlight; ++i) {
+    if (im.image_available[i] != VK_NULL_HANDLE)
+      vkDestroySemaphore(im.device, im.image_available[i], nullptr);
+    if (im.in_flight[i] != VK_NULL_HANDLE)
+      vkDestroyFence(im.device, im.in_flight[i], nullptr);
+    im.image_available[i] = VK_NULL_HANDLE;
+    im.in_flight[i] = VK_NULL_HANDLE;
+    im.fence_pending[i] = false;
+  }
+  if (im.command_pool != VK_NULL_HANDLE)
+    vkDestroyCommandPool(im.device, im.command_pool, nullptr);
+  if (im.pipeline != VK_NULL_HANDLE)
+    vkDestroyPipeline(im.device, im.pipeline, nullptr);
+  if (im.pipeline_layout != VK_NULL_HANDLE)
+    vkDestroyPipelineLayout(im.device, im.pipeline_layout, nullptr);
+  if (im.render_pass != VK_NULL_HANDLE)
+    vkDestroyRenderPass(im.device, im.render_pass, nullptr);
+  if (im.vertex_buffer != VK_NULL_HANDLE)
+    vkDestroyBuffer(im.device, im.vertex_buffer, nullptr);
+  if (im.vertex_memory != VK_NULL_HANDLE)
+    vkFreeMemory(im.device, im.vertex_memory, nullptr);
+  if (im.index_buffer != VK_NULL_HANDLE)
+    vkDestroyBuffer(im.device, im.index_buffer, nullptr);
+  if (im.index_memory != VK_NULL_HANDLE)
+    vkFreeMemory(im.device, im.index_memory, nullptr);
+  // Pipeline cache blob is not saved from a lost device; the disk
+  // copy from the last healthy shutdown remains valid.
+  if (im.pipeline_cache != VK_NULL_HANDLE)
+    vkDestroyPipelineCache(im.device, im.pipeline_cache, nullptr);
+  im.command_pool = VK_NULL_HANDLE;
+  im.frame_sync_ready = false;
+  im.frame_index = 0;
+  im.swapchain_dirty = false;
+  im.pipeline = VK_NULL_HANDLE;
+  im.pipeline_layout = VK_NULL_HANDLE;
+  im.render_pass = VK_NULL_HANDLE;
+  im.vertex_buffer = VK_NULL_HANDLE;
+  im.vertex_memory = VK_NULL_HANDLE;
+  im.index_buffer = VK_NULL_HANDLE;
+  im.index_memory = VK_NULL_HANDLE;
+  im.pipeline_cache = VK_NULL_HANDLE;
+  im.skinned_sets = {};
+  vkDestroyDevice(im.device, nullptr);
+  im.device = VK_NULL_HANDLE;
+  im.graphics_queue = VK_NULL_HANDLE;
+  im.present_queue = VK_NULL_HANDLE;
+  // CPU-side scene/character data survives; GPU copies re-upload.
+  scene_dirty_ = scene_mesh_set_;
+  character_dirty_ = character_set_;
+}
+
+bool VulkanRenderer::handleDeviceLost(const char* where) {
+  GV_LOGE("VK_ERROR_DEVICE_LOST at %s; stopping submissions", where);
+  crash::breadcrumb("renderer: device lost");
+  device_lost_ = true;
+  state_ = State::Error;
+  status_detail_ = std::string("VK_ERROR_DEVICE_LOST at ") + where +
+                   "; recreating device";
+  teardownDeviceObjects();
+  return false;
+}
+
+bool VulkanRenderer::recoverDeviceLost() {
+  Impl& im = *impl_;
+  if (!device_lost_) return true;
+  if (im.window == nullptr) {
+    status_detail_ = "VK_ERROR_DEVICE_LOST; waiting for a surface";
+    return false;  // attach() with a new surface recovers instead
+  }
+  constexpr int kMaxDeviceLostRecoveries = 3;
+  if (device_lost_recoveries_ >= kMaxDeviceLostRecoveries) {
+    // Repeated loss: stop retrying, release the surface and let the
+    // Kotlin CPU fallback explain instead of looping forever.
+    enterCpuFallback(
+        "VK_ERROR_DEVICE_LOST: recovery failed repeatedly");
+    return false;
+  }
+  ++device_lost_recoveries_;
+  GV_LOGI("device-lost recovery attempt %d", device_lost_recoveries_);
+  crash::breadcrumb("renderer: device-lost recovery attach");
+  // Hold an extra window ref across attach()'s detach() so the
+  // window cannot be destroyed between release and re-acquire.
+  ANativeWindow_acquire(im.window);
+  bool ok = attach(im.window);
+  ANativeWindow_release(im.window);
+  if (!ok && state_ != State::Unavailable) {
+    // attach() already recorded the reason. Keep device_lost_ set
+    // only if the device is still gone/lost (next frame retries
+    // until the budget is exhausted); a healthy device that failed
+    // e.g. swapchain creation uses the normal Error retry path.
+    device_lost_ =
+        im.device == VK_NULL_HANDLE ||
+        status_detail_.find("VK_ERROR_DEVICE_LOST") !=
+            std::string::npos;
+    state_ = State::Error;
+  }
+  return ok;
+}
+
 void VulkanRenderer::resize(int width, int height) {
   Impl& im = *impl_;
   if (width > 0 && height > 0 &&
@@ -568,7 +729,7 @@ void VulkanRenderer::shutdown() {
   destroySceneGpuObjects();
   detach();
   if (im.device != VK_NULL_HANDLE) {
-    vkDeviceWaitIdle(im.device);
+    if (!device_lost_) vkDeviceWaitIdle(im.device);
     for (int i = 0; i < kFramesInFlight; ++i) {
       if (im.image_available[i] != VK_NULL_HANDLE)
         vkDestroySemaphore(im.device, im.image_available[i], nullptr);
@@ -602,6 +763,12 @@ void VulkanRenderer::shutdown() {
     im.vertex_memory = VK_NULL_HANDLE;
     im.index_buffer = VK_NULL_HANDLE;
     im.index_memory = VK_NULL_HANDLE;
+    // Persist compiled pipelines for the next launch, then release
+    // the cache (all pipelines using it are already destroyed).
+    savePipelineCache();
+    if (im.pipeline_cache != VK_NULL_HANDLE)
+      vkDestroyPipelineCache(im.device, im.pipeline_cache, nullptr);
+    im.pipeline_cache = VK_NULL_HANDLE;
     vkDestroyDevice(im.device, nullptr);
     im.device = VK_NULL_HANDLE;
     im.graphics_queue = VK_NULL_HANDLE;
@@ -614,6 +781,8 @@ void VulkanRenderer::shutdown() {
   }
   state_ = State::Uninitialized;
   status_detail_.clear();
+  device_lost_ = false;
+  device_lost_recoveries_ = 0;
 }
 
 std::string VulkanRenderer::status() const {
@@ -635,6 +804,88 @@ std::string VulkanRenderer::status() const {
     default:
       return status_detail_.empty() ? "Vulkan not initialised (no surface)"
                                     : status_detail_;
+  }
+}
+
+void VulkanRenderer::ensurePipelineCache() {
+  Impl& im = *impl_;
+  if (im.pipeline_cache != VK_NULL_HANDLE ||
+      im.device == VK_NULL_HANDLE)
+    return;
+  // Load the persisted blob only when its header matches this
+  // device + driver exactly (VkPipelineCacheHeaderVersionOne);
+  // a stale/foreign blob is ignored, never handed to the driver.
+  std::vector<std::uint8_t> blob;
+  if (!pipeline_cache_path_.empty()) {
+    if (std::FILE* f = std::fopen(pipeline_cache_path_.c_str(), "rb")) {
+      std::fseek(f, 0, SEEK_END);
+      long size = std::ftell(f);
+      std::fseek(f, 0, SEEK_SET);
+      constexpr long kMaxCacheBytes = 16 * 1024 * 1024;
+      if (size >= long(sizeof(VkPipelineCacheHeaderVersionOne)) &&
+          size <= kMaxCacheBytes) {
+        blob.resize(std::size_t(size));
+        if (std::fread(blob.data(), 1, blob.size(), f) != blob.size())
+          blob.clear();
+      }
+      std::fclose(f);
+    }
+    if (!blob.empty()) {
+      VkPipelineCacheHeaderVersionOne header{};
+      std::memcpy(&header, blob.data(), sizeof(header));
+      VkPhysicalDeviceProperties props{};
+      vkGetPhysicalDeviceProperties(im.physical, &props);
+      if (header.headerSize != sizeof(header) ||
+          header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+          header.vendorID != props.vendorID ||
+          header.deviceID != props.deviceID ||
+          std::memcmp(header.pipelineCacheUUID, props.pipelineCacheUUID,
+                      VK_UUID_SIZE) != 0)
+        blob.clear();  // driver/device changed: start fresh
+    }
+  }
+  VkPipelineCacheCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  info.initialDataSize = blob.size();
+  info.pInitialData = blob.empty() ? nullptr : blob.data();
+  if (vkCreatePipelineCache(im.device, &info, nullptr,
+                            &im.pipeline_cache) != VK_SUCCESS) {
+    // A rejected blob must not lose caching entirely: retry empty.
+    im.pipeline_cache = VK_NULL_HANDLE;
+    info.initialDataSize = 0;
+    info.pInitialData = nullptr;
+    vkCreatePipelineCache(im.device, &info, nullptr,
+                          &im.pipeline_cache);  // null is acceptable
+  } else if (!blob.empty()) {
+    GV_LOGI("pipeline cache loaded (%zu bytes)", blob.size());
+  }
+}
+
+void VulkanRenderer::savePipelineCache() {
+  Impl& im = *impl_;
+  if (im.pipeline_cache == VK_NULL_HANDLE ||
+      im.device == VK_NULL_HANDLE || pipeline_cache_path_.empty())
+    return;
+  std::size_t size = 0;
+  if (vkGetPipelineCacheData(im.device, im.pipeline_cache, &size,
+                             nullptr) != VK_SUCCESS ||
+      size == 0)
+    return;
+  std::vector<std::uint8_t> blob(size);
+  if (vkGetPipelineCacheData(im.device, im.pipeline_cache, &size,
+                             blob.data()) != VK_SUCCESS)
+    return;
+  blob.resize(size);
+  // Write-then-rename so a kill mid-write never leaves a torn blob
+  // (the header check would reject it anyway, but keep it clean).
+  std::string tmp = pipeline_cache_path_ + ".tmp";
+  if (std::FILE* f = std::fopen(tmp.c_str(), "wb")) {
+    bool ok = std::fwrite(blob.data(), 1, blob.size(), f) == blob.size();
+    ok = std::fclose(f) == 0 && ok;
+    if (ok && std::rename(tmp.c_str(), pipeline_cache_path_.c_str()) == 0)
+      GV_LOGI("pipeline cache saved (%zu bytes)", blob.size());
+    else
+      std::remove(tmp.c_str());
   }
 }
 
@@ -1122,7 +1373,8 @@ bool VulkanRenderer::createPipeline(std::string& error) {
   pipeline_info.basePipelineHandle = VK_NULL_HANDLE;
   pipeline_info.basePipelineIndex = -1;
   crash::breadcrumb("createPipeline: vkCreateGraphicsPipelines");
-  r = vkCreateGraphicsPipelines(im.device, VK_NULL_HANDLE, 1,
+  ensurePipelineCache();
+  r = vkCreateGraphicsPipelines(im.device, im.pipeline_cache, 1,
                                 &pipeline_info, nullptr, &im.pipeline);
   vkDestroyShaderModule(im.device, vert, nullptr);
   vkDestroyShaderModule(im.device, frag, nullptr);
@@ -1192,6 +1444,7 @@ bool VulkanRenderer::createFrameSync(std::string& error) {
       return false;
     }
   }
+  for (int i = 0; i < kFramesInFlight; ++i) im.fence_pending[i] = false;
   im.frame_sync_ready = true;
   return true;
 }
@@ -1199,6 +1452,8 @@ bool VulkanRenderer::createFrameSync(std::string& error) {
 int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
   Impl& im = *impl_;
   if (state_ == State::Unavailable) return kDrawUnavailable;
+  if (device_lost_ && !recoverDeviceLost())
+    return state_ == State::Unavailable ? kDrawUnavailable : kDrawError;
   if (state_ == State::Error && im.swapchain_dirty &&
       im.device != VK_NULL_HANDLE && im.surface != VK_NULL_HANDLE) {
     // A resize after a transient failure (e.g. zero extent while the
@@ -1207,6 +1462,10 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
     if (createSwapchain(error)) {
       state_ = State::Ready;
       status_detail_.clear();
+    } else if (error.find("VK_ERROR_DEVICE_LOST") !=
+               std::string::npos) {
+      handleDeviceLost("vkCreateSwapchainKHR");
+      return kDrawError;
     } else {
       status_detail_ = "swapchain recreate: " + error;
       return kDrawError;
@@ -1237,6 +1496,10 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
   if (im.swapchain_dirty) {
     std::string error;
     if (!createSwapchain(error)) {
+      if (error.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
+        handleDeviceLost("vkCreateSwapchainKHR");
+        return kDrawError;
+      }
       state_ = State::Error;
       status_detail_ = "swapchain recreate: " + error;
       return kDrawError;
@@ -1249,26 +1512,67 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
       im.index_buffer == VK_NULL_HANDLE) {
     std::string error;
     if (!createPipeline(error) || !createBuffers(error)) {
+      if (error.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
+        handleDeviceLost("MVP pipeline creation");
+        return kDrawError;
+      }
       enterCpuFallback("MVP pipeline: " + error);
       return kDrawUnavailable;
     }
   }
 
   const std::size_t frame = im.frame_index;
-  if (vkWaitForFences(im.device, 1, &im.in_flight[frame], VK_TRUE,
-                      1000000000ull) != VK_SUCCESS) {
-    status_detail_ = "frame fence timeout (GPU hung?)";
+  VkResult r = vkWaitForFences(im.device, 1, &im.in_flight[frame],
+                               VK_TRUE, kFrameWaitTimeoutNs);
+  if (r == VK_TIMEOUT) {
+    status_detail_ = "frame fence busy; frame dropped";
+    return kDrawNotReady;  // retry same slot next tick, state intact
+  }
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkWaitForFences");
+    return kDrawError;
+  }
+  if (r != VK_SUCCESS) {
+    state_ = State::Error;
+    status_detail_ = std::string("vkWaitForFences: ") + resultName(r);
+    return kDrawError;
+  }
+  im.fence_pending[frame] = false;
+
+  // Reset+begin BEFORE acquiring: a recording failure then leaks no
+  // swapchain image/semaphore, and the fence stays signaled.
+  VkCommandBuffer cmd = im.command_buffers[frame];
+  r = vkResetCommandBuffer(cmd, 0);
+  if (r == VK_SUCCESS) {
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    r = vkBeginCommandBuffer(cmd, &begin);
+  }
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkBeginCommandBuffer");
+    return kDrawError;
+  }
+  if (r != VK_SUCCESS) {
+    state_ = State::Error;
+    status_detail_ =
+        std::string("command buffer begin: ") + resultName(r);
     return kDrawError;
   }
 
   std::uint32_t image_index = 0;
-  VkResult r = vkAcquireNextImageKHR(im.device, im.swapchain, 1000000000ull,
-                                     im.image_available[frame],
-                                     VK_NULL_HANDLE, &image_index);
-  if (r == VK_TIMEOUT) return kDrawNotReady;
+  r = vkAcquireNextImageKHR(im.device, im.swapchain,
+                            kFrameWaitTimeoutNs,
+                            im.image_available[frame], VK_NULL_HANDLE,
+                            &image_index);
+  if (r == VK_TIMEOUT || r == VK_NOT_READY)
+    return kDrawNotReady;  // semaphore unsignaled on timeout (spec)
   if (r == VK_ERROR_OUT_OF_DATE_KHR) {
     im.swapchain_dirty = true;
     return kDrawNotReady;  // recreated at the top of the next frame
+  }
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkAcquireNextImageKHR");
+    return kDrawError;
   }
   if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
     state_ = State::Error;
@@ -1277,13 +1581,6 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
     return kDrawError;
   }
   if (r == VK_SUBOPTIMAL_KHR) im.swapchain_dirty = true;
-
-  vkResetFences(im.device, 1, &im.in_flight[frame]);
-  VkCommandBuffer cmd = im.command_buffers[frame];
-  vkResetCommandBuffer(cmd, 0);
-  VkCommandBufferBeginInfo begin{};
-  begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  vkBeginCommandBuffer(cmd, &begin);
 
   // Clear to the GameVerse background (#0B1020) so the host matches
   // the shell even before scene content loads.
@@ -1336,8 +1633,34 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
   vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
 
   vkCmdEndRenderPass(cmd);
-  vkEndCommandBuffer(cmd);
+  r = vkEndCommandBuffer(cmd);
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkEndCommandBuffer");
+    return kDrawError;
+  }
+  if (r != VK_SUCCESS) {
+    // Image acquired but unrecordable: recreate the swapchain to
+    // recover the image/semaphore instead of reusing either.
+    state_ = State::Error;
+    im.swapchain_dirty = true;
+    status_detail_ =
+        std::string("vkEndCommandBuffer: ") + resultName(r);
+    return kDrawError;
+  }
 
+  // Reset the fence only now, immediately before submit: every
+  // earlier failure path leaves it signaled for the next frame.
+  r = vkResetFences(im.device, 1, &im.in_flight[frame]);
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkResetFences");
+    return kDrawError;
+  }
+  if (r != VK_SUCCESS) {
+    state_ = State::Error;
+    im.swapchain_dirty = true;
+    status_detail_ = std::string("vkResetFences: ") + resultName(r);
+    return kDrawError;
+  }
   VkPipelineStageFlags wait_stage =
       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   VkSubmitInfo submit{};
@@ -1350,11 +1673,25 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
   submit.signalSemaphoreCount = 1;
   submit.pSignalSemaphores = &im.render_finished[image_index];
   r = vkQueueSubmit(im.graphics_queue, 1, &submit, im.in_flight[frame]);
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkQueueSubmit");
+    return kDrawError;
+  }
   if (r != VK_SUCCESS) {
+    // Fence was reset but nothing submitted: signal it with an empty
+    // batch so the slot is reusable; failure here means the device
+    // is gone in practice.
+    if (vkQueueSubmit(im.graphics_queue, 0, nullptr,
+                      im.in_flight[frame]) != VK_SUCCESS) {
+      handleDeviceLost("vkQueueSubmit (fence recovery)");
+      return kDrawError;
+    }
     state_ = State::Error;
+    im.swapchain_dirty = true;  // acquired image was never presented
     status_detail_ = std::string("vkQueueSubmit: ") + resultName(r);
     return kDrawError;
   }
+  im.fence_pending[frame] = true;
 
   VkPresentInfoKHR present{};
   present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -1364,6 +1701,10 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
   present.pSwapchains = &im.swapchain;
   present.pImageIndices = &image_index;
   r = vkQueuePresentKHR(im.present_queue, &present);
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkQueuePresentKHR");
+    return kDrawError;
+  }
   if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
     im.swapchain_dirty = true;
   } else if (r != VK_SUCCESS) {
@@ -1373,7 +1714,7 @@ int VulkanRenderer::drawFrame(float dt_seconds, InputState& input) {
   }
 
   im.frame_index = (frame + 1) % kFramesInFlight;
-  ++presented_frames_;
+  if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) ++presented_frames_;
   return kDrawOk;
 }
 
@@ -1426,6 +1767,11 @@ struct SceneGpuState {
   VkPipelineLayout scene_pipeline_layout = VK_NULL_HANDLE;
   VkPipelineLayout skinned_pipeline_layout = VK_NULL_HANDLE;
   VkPipeline scene_pipeline = VK_NULL_HANDLE;
+  VkPipeline scene_nocull_pipeline = VK_NULL_HANDLE;  // CPU characters
+  VkPipeline instanced_pipeline = VK_NULL_HANDLE;
+  DynamicBuffer box_template_vertices;
+  DynamicBuffer box_template_indices;
+  DynamicBuffer box_instances;
   VkPipeline skinned_pipeline = VK_NULL_HANDLE;
   VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
   VkSampler sampler = VK_NULL_HANDLE;
@@ -1434,8 +1780,19 @@ struct SceneGpuState {
   bool atlas_uploaded = false;
   // Per frame-slot dynamic buffers: a slot's buffers are only
   // rewritten after that slot's fence has been waited on.
-  std::array<DynamicBuffer, kFramesInFlight> scene_vertices;
-  std::array<DynamicBuffer, kFramesInFlight> scene_indices;
+  // Static scene geometry: ONE device-local vertex+index buffer,
+  // uploaded once via staging when the resident mesh is built and
+  // shared by every frame slot (never rewritten per frame).
+  DynamicBuffer scene_vertices;
+  DynamicBuffer scene_indices;
+  std::array<DynamicBuffer, kFramesInFlight> indirect;
+  // Descriptor set per SceneBatch::textureId (built at upload).
+  std::vector<VkDescriptorSet> texture_sets_by_id;
+  // Reused visible-batch scratch: capacity retained, zero
+  // per-frame allocation in the draw loop.
+  std::vector<const render::SceneBatch*> visible;
+  std::vector<const render::SceneMesh::Cell*> visible_cells;
+  std::vector<const render::InstanceBatch*> visible_instances;
   std::array<DynamicBuffer, kFramesInFlight> cpu_char_vertices;
   std::array<DynamicBuffer, kFramesInFlight> cpu_char_indices;
   std::array<DynamicBuffer, kFramesInFlight> remote_vertices;
@@ -1471,10 +1828,18 @@ bool ensureDynamicBuffer(VkDevice device, VkPhysicalDevice physical,
   }
   VkMemoryRequirements req{};
   vkGetBufferMemoryRequirements(device, buf.buffer, &req);
+  // Host-visible coherent (cached) first: device-local host-visible
+  // on Mali is uncached/write-combined, and CPU-skin/bones buffers
+  // are memcpy-written every frame -- that made FPS worse on device.
   std::uint32_t type = findMemoryType(
       physical, req.memoryTypeBits,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+          VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+  if (type == UINT32_MAX)
+    type = findMemoryType(physical, req.memoryTypeBits,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   if (type == UINT32_MAX) {
     error = "no host-visible memory for scene buffers";
     return false;
@@ -1498,6 +1863,112 @@ bool ensureDynamicBuffer(VkDevice device, VkPhysicalDevice physical,
     return false;
   }
   buf.capacity = size;
+  return true;
+}
+
+// Static (GPU-only) buffer upload: staging host buffer -> device-
+// local destination, once. The CPU never writes it again, so the
+// uncached-device-local penalty that hurt per-frame buffers does
+// not apply; the GPU reads it from its fastest memory every frame.
+void destroyDynamicBuffer(VkDevice device,
+                          SceneGpuState::DynamicBuffer& buf);
+bool uploadStaticBuffer(VkDevice device, VkPhysicalDevice physical,
+                        VkQueue queue, VkCommandPool pool,
+                        VkBufferUsageFlags usage, const void* data,
+                        VkDeviceSize size,
+                        SceneGpuState::DynamicBuffer& dst,
+                        std::string& error) {
+  if (size == 0) size = 16;
+  // Replacing a buffer frames may still reference: rare (resident
+  // rebuild), so a full idle wait is correct and cheap enough.
+  if (dst.buffer != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
+  SceneGpuState::DynamicBuffer staging;
+  if (!ensureDynamicBuffer(device, physical,
+                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT, size,
+                           staging, error))
+    return false;
+  if (data != nullptr) std::memcpy(staging.mapped, data, size);
+  if (dst.mapped != nullptr) vkUnmapMemory(device, dst.memory);
+  if (dst.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, dst.buffer, nullptr);
+  if (dst.memory != VK_NULL_HANDLE) vkFreeMemory(device, dst.memory, nullptr);
+  dst = {};
+  VkBufferCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  info.size = size;
+  info.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VkResult r = vkCreateBuffer(device, &info, nullptr, &dst.buffer);
+  if (r != VK_SUCCESS) {
+    error = std::string("vkCreateBuffer(static): ") + resultName(r);
+    destroyDynamicBuffer(device, staging);
+    return false;
+  }
+  VkMemoryRequirements req{};
+  vkGetBufferMemoryRequirements(device, dst.buffer, &req);
+  std::uint32_t type = findMemoryType(
+      physical, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (type == UINT32_MAX)  // unified-memory fallback: any type
+    type = findMemoryType(physical, req.memoryTypeBits, 0);
+  if (type == UINT32_MAX) {
+    error = "no memory type for static buffer";
+    destroyDynamicBuffer(device, staging);
+    return false;
+  }
+  VkMemoryAllocateInfo alloc{};
+  alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  alloc.allocationSize = req.size;
+  alloc.memoryTypeIndex = type;
+  r = vkAllocateMemory(device, &alloc, nullptr, &dst.memory);
+  if (r != VK_SUCCESS) {
+    error = std::string("vkAllocateMemory(static): ") + resultName(r);
+    destroyDynamicBuffer(device, staging);
+    return false;
+  }
+  vkBindBufferMemory(device, dst.buffer, dst.memory, 0);
+  VkCommandBufferAllocateInfo cmd_alloc{};
+  cmd_alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cmd_alloc.commandPool = pool;
+  cmd_alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cmd_alloc.commandBufferCount = 1;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  if (vkAllocateCommandBuffers(device, &cmd_alloc, &cmd) != VK_SUCCESS) {
+    error = "static upload command buffer failed";
+    destroyDynamicBuffer(device, staging);
+    return false;
+  }
+  VkCommandBufferBeginInfo begin{};
+  begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  r = vkBeginCommandBuffer(cmd, &begin);
+  if (r != VK_SUCCESS) {
+    error = std::string("static upload begin: ") + resultName(r);
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+    destroyDynamicBuffer(device, staging);
+    return false;
+  }
+  VkBufferCopy copy{0, 0, size};
+  vkCmdCopyBuffer(cmd, staging.buffer, dst.buffer, 1, &copy);
+  r = vkEndCommandBuffer(cmd);
+  if (r != VK_SUCCESS) {
+    error = std::string("static upload end: ") + resultName(r);
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+    destroyDynamicBuffer(device, staging);
+    return false;
+  }
+  VkSubmitInfo submit{};
+  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd;
+  r = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
+  if (r == VK_SUCCESS) r = vkQueueWaitIdle(queue);
+  vkFreeCommandBuffers(device, pool, 1, &cmd);
+  destroyDynamicBuffer(device, staging);
+  if (r != VK_SUCCESS) {
+    error = std::string("static upload submit: ") + resultName(r);
+    return false;
+  }
+  dst.capacity = size;
+  dst.mapped = nullptr;  // GPU-only
   return true;
 }
 
@@ -1526,7 +1997,6 @@ void VulkanRenderer::setSceneMesh(
   scene_textures_ = std::move(textures);
   scene_mesh_set_ = true;
   scene_dirty_ = true;
-  if (impl_ != nullptr) impl_->scene_dirty_slots = 0;
 }
 void VulkanRenderer::clearSceneMesh() {
   scene_mesh_set_ = false;
@@ -1554,15 +2024,19 @@ void VulkanRenderer::destroySceneGpuObjects() {
   Impl& im = *impl_;
   if (im.device == VK_NULL_HANDLE || im.scene_gpu == nullptr) return;
   auto& sg = *im.scene_gpu;
-  vkDeviceWaitIdle(im.device);
+  if (!device_lost_) vkDeviceWaitIdle(im.device);
   for (auto& [key, tex] : sg.textures) destroyTexture(im.device, tex);
   sg.textures.clear();
   destroyTexture(im.device, sg.atlas);
   sg.atlas_uploaded = false;
   sg.char_uploaded = false;
+  destroyDynamicBuffer(im.device, sg.scene_vertices);
+  destroyDynamicBuffer(im.device, sg.scene_indices);
+  destroyDynamicBuffer(im.device, sg.box_template_vertices);
+  destroyDynamicBuffer(im.device, sg.box_template_indices);
+  destroyDynamicBuffer(im.device, sg.box_instances);
   for (int i = 0; i < kFramesInFlight; ++i) {
-    destroyDynamicBuffer(im.device, sg.scene_vertices[i]);
-    destroyDynamicBuffer(im.device, sg.scene_indices[i]);
+    destroyDynamicBuffer(im.device, sg.indirect[i]);
     destroyDynamicBuffer(im.device, sg.cpu_char_vertices[i]);
     destroyDynamicBuffer(im.device, sg.cpu_char_indices[i]);
     destroyDynamicBuffer(im.device, sg.remote_vertices[i]);
@@ -1573,6 +2047,10 @@ void VulkanRenderer::destroySceneGpuObjects() {
   destroyDynamicBuffer(im.device, sg.char_indices);
   if (sg.scene_pipeline != VK_NULL_HANDLE)
     vkDestroyPipeline(im.device, sg.scene_pipeline, nullptr);
+  if (sg.scene_nocull_pipeline != VK_NULL_HANDLE)
+    vkDestroyPipeline(im.device, sg.scene_nocull_pipeline, nullptr);
+  if (sg.instanced_pipeline != VK_NULL_HANDLE)
+    vkDestroyPipeline(im.device, sg.instanced_pipeline, nullptr);
   if (sg.skinned_pipeline != VK_NULL_HANDLE)
     vkDestroyPipeline(im.device, sg.skinned_pipeline, nullptr);
   if (sg.scene_pipeline_layout != VK_NULL_HANDLE)
@@ -1587,6 +2065,8 @@ void VulkanRenderer::destroySceneGpuObjects() {
     vkDestroyDescriptorSetLayout(im.device, sg.skinned_set_layout, nullptr);
   if (sg.sampler != VK_NULL_HANDLE)
     vkDestroySampler(im.device, sg.sampler, nullptr);
+  // The shared pipeline cache lives in Impl (disk-persisted); it
+  // outlives scene GPU objects and is released in shutdown().
   delete im.scene_gpu;
   im.scene_gpu = nullptr;
   im.skinned_sets = {};
@@ -1599,6 +2079,8 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
   // draw path bind VK_NULL_HANDLE as the skinned pipeline.
   if (im.scene_gpu != nullptr &&
       im.scene_gpu->scene_pipeline != VK_NULL_HANDLE &&
+      im.scene_gpu->scene_nocull_pipeline != VK_NULL_HANDLE &&
+      im.scene_gpu->instanced_pipeline != VK_NULL_HANDLE &&
       im.scene_gpu->skinned_pipeline != VK_NULL_HANDLE)
     return true;
   if (im.device == VK_NULL_HANDLE || im.render_pass == VK_NULL_HANDLE) {
@@ -1616,6 +2098,7 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     return false;
   };
 
+  ensurePipelineCache();  // shared, disk-loaded; null is acceptable
   crash::breadcrumb("createSceneResources: sampler/descriptors");
   if (sg.sampler == VK_NULL_HANDLE) {
     VkSamplerCreateInfo sampler_info{};
@@ -1663,6 +2146,9 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     pool_sizes[1].descriptorCount = 16;
     VkDescriptorPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    // FREE flag: evicted texture descriptor sets return to the pool
+    // instead of leaking a slot per texture key across games.
+    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     pool_info.maxSets = 128;
     pool_info.poolSizeCount = 2;
     pool_info.pPoolSizes = pool_sizes;
@@ -1697,7 +2183,9 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
                            std::size_t vert_bytes,
                            VkPipelineLayout layout, std::uint32_t stride,
                            const VkVertexInputAttributeDescription* attrs,
-                           std::uint32_t attr_count, VkPipeline& out) {
+                           std::uint32_t attr_count, VkPipeline& out,
+                           bool cull_back = false,
+                           bool instanced = false) {
     auto module = [&](const std::uint32_t* words, std::size_t bytes,
                       VkShaderModule& mod) {
       VkShaderModuleCreateInfo info{};
@@ -1723,15 +2211,18 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = frag;
     stages[1].pName = "main";
-    VkVertexInputBindingDescription binding{};
-    binding.binding = 0;
-    binding.stride = stride;
-    binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    VkVertexInputBindingDescription bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].stride = stride;
+    bindings[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    bindings[1].binding = 1;
+    bindings[1].stride = sizeof(render::BoxInstance);
+    bindings[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType =
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vertex_input.vertexBindingDescriptionCount = 1;
-    vertex_input.pVertexBindingDescriptions = &binding;
+    vertex_input.vertexBindingDescriptionCount = instanced ? 2 : 1;
+    vertex_input.pVertexBindingDescriptions = bindings;
     vertex_input.vertexAttributeDescriptionCount = attr_count;
     vertex_input.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo assembly{};
@@ -1753,9 +2244,14 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    // Cull NONE until winding is device-verified; depth still resolves
-    // occlusion correctly.
-    raster.cullMode = VK_CULL_MODE_NONE;
+    // Scene geometry winding is outward (headless-verified: 93k/93k
+    // FarmVerse tris, front = CCW in framebuffer space with the
+    // Vulkan Y-flip projection). Culling back faces halves fragment
+    // work vs the old CULL_NONE -- the webapp always culled, which
+    // is a large part of why it ran faster. Characters keep
+    // CULL_NONE (hair/cloth shells are double-sided).
+    raster.cullMode =
+        cull_back ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{};
@@ -1809,7 +2305,7 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     info.basePipelineHandle = VK_NULL_HANDLE;
     info.basePipelineIndex = -1;
     crash::breadcrumb("createSceneResources: vkCreateGraphicsPipelines");
-    VkResult r = vkCreateGraphicsPipelines(im.device, VK_NULL_HANDLE, 1,
+    VkResult r = vkCreateGraphicsPipelines(im.device, im.pipeline_cache, 1,
                                            &info, nullptr, &out);
     vkDestroyShaderModule(im.device, vert, nullptr);
     vkDestroyShaderModule(im.device, frag, nullptr);
@@ -1820,14 +2316,37 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
     crash::breadcrumb("createSceneResources: scene pipeline");
     VkVertexInputAttributeDescription attrs[4]{};
     attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
-    attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12};
-    attrs[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT, 24};
-    attrs[3] = {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32};
+    attrs[1] = {1, 0, VK_FORMAT_R8G8B8A8_SNORM, 12};
+    attrs[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT, 16};
+    attrs[3] = {3, 0, VK_FORMAT_R8G8B8A8_UNORM, 24};
     if (!make_pipeline(kSceneVertexSpirv, sizeof(kSceneVertexSpirv),
                        sg.scene_pipeline_layout,
                        sizeof(render::SceneVertex), attrs, 4,
-                       sg.scene_pipeline))
+                       sg.scene_pipeline, /*cull_back=*/true))
       return fail("scene pipeline creation failed");
+    if (!make_pipeline(kSceneVertexSpirv, sizeof(kSceneVertexSpirv),
+                       sg.scene_pipeline_layout,
+                       sizeof(render::SceneVertex), attrs, 4,
+                       sg.scene_nocull_pipeline, /*cull_back=*/false))
+      return fail("scene nocull pipeline creation failed");
+  }
+  if (sg.instanced_pipeline == VK_NULL_HANDLE) {
+    crash::breadcrumb("createSceneResources: instanced pipeline");
+    VkVertexInputAttributeDescription attrs[7]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
+    attrs[1] = {1, 0, VK_FORMAT_R8G8B8A8_SNORM, 12};
+    attrs[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT, 16};
+    attrs[3] = {3, 1, VK_FORMAT_R32G32B32_SFLOAT, 0};
+    attrs[4] = {4, 1, VK_FORMAT_R32G32B32_SFLOAT, 12};
+    attrs[5] = {5, 1, VK_FORMAT_R32G32_SFLOAT, 24};
+    attrs[6] = {6, 1, VK_FORMAT_R8G8B8A8_UNORM, 32};
+    if (!make_pipeline(kInstancedVertexSpirv,
+                       sizeof(kInstancedVertexSpirv),
+                       sg.scene_pipeline_layout,
+                       sizeof(render::SceneVertex), attrs, 7,
+                       sg.instanced_pipeline, /*cull_back=*/true,
+                       /*instanced=*/true))
+      return fail("instanced pipeline creation failed");
   }
   if (sg.skinned_pipeline == VK_NULL_HANDLE) {
     crash::breadcrumb("createSceneResources: skinned pipeline");
@@ -1844,6 +2363,9 @@ bool VulkanRenderer::createSceneResources(std::string& error) {
       return fail("skinned pipeline creation failed");
   }
   sg.error.clear();
+  // All scene pipelines exist now: persist the cache so the next
+  // launch skips shader compilation (first-frame stutter).
+  savePipelineCache();
   return true;
 }
 
@@ -1953,7 +2475,14 @@ bool uploadTexture(const UploadContext& im,
   VkCommandBufferBeginInfo begin{};
   begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  vkBeginCommandBuffer(cmd, &begin);
+  r = vkBeginCommandBuffer(cmd, &begin);
+  if (r != VK_SUCCESS) {
+    error = std::string("texture upload begin: ") + resultName(r);
+    vkFreeCommandBuffers(im.device, im.pool, 1, &cmd);
+    destroyTexture(im.device, out);
+    destroyDynamicBuffer(im.device, staging);
+    return false;
+  }
   auto barrier = [&](std::uint32_t base_level, std::uint32_t levels,
                      VkImageLayout from, VkImageLayout to,
                      VkAccessFlags src_access, VkAccessFlags dst_access,
@@ -2021,7 +2550,14 @@ bool uploadTexture(const UploadContext& im,
           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT,
           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-  vkEndCommandBuffer(cmd);
+  r = vkEndCommandBuffer(cmd);
+  if (r != VK_SUCCESS) {
+    error = std::string("texture upload end: ") + resultName(r);
+    vkFreeCommandBuffers(im.device, im.pool, 1, &cmd);
+    destroyTexture(im.device, out);
+    destroyDynamicBuffer(im.device, staging);
+    return false;
+  }
   VkSubmitInfo submit{};
   submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit.commandBufferCount = 1;
@@ -2087,9 +2623,42 @@ bool allocateTextureSet(const UploadContext& im,
 bool VulkanRenderer::uploadSceneMesh(std::string& error) {
   Impl& im = *impl_;
   auto& sg = *im.scene_gpu;
-  // Textures are cached by declared key across area-stream rebuilds;
-  // only new keys upload.
-  for (const auto& batch : scene_mesh_.batches) {
+  // Textures are cached by declared key across resident rebuilds;
+  // only new keys upload. The cache is capped: beyond the cap,
+  // textures the current resident mesh does not use are evicted
+  // (GPU image + descriptor set freed) so switching games cannot
+  // grow GPU memory or exhaust the 128-set descriptor pool. This
+  // runs on scene upload (launch/re-resident), never per frame.
+  std::vector<std::string> batch_keys;
+  for (const auto& b : scene_mesh_.batches) batch_keys.push_back(b.textureKey);
+  for (const auto& b : scene_mesh_.instanceBatches)
+    batch_keys.push_back(b.textureKey);
+  {
+    constexpr std::size_t kMaxCachedTextures = 96;
+    if (sg.textures.size() > kMaxCachedTextures) {
+      std::set<std::string> needed(batch_keys.begin(), batch_keys.end());
+      bool evicted_any = false;
+      for (auto it = sg.textures.begin();
+           it != sg.textures.end() &&
+           sg.textures.size() > kMaxCachedTextures;) {
+        if (needed.count(it->first)) { ++it; continue; }
+        if (!evicted_any) {
+          // In-flight frames may reference evicted textures; this is
+          // an upload-path wait, not a per-frame one.
+          if (!device_lost_) vkDeviceWaitIdle(im.device);
+          evicted_any = true;
+        }
+        if (it->second.set != VK_NULL_HANDLE)
+          vkFreeDescriptorSets(im.device, sg.descriptor_pool, 1,
+                               &it->second.set);
+        destroyTexture(im.device, it->second);
+        it = sg.textures.erase(it);
+      }
+    }
+  }
+  for (const auto& batch_key : batch_keys) {
+    struct BatchKey { const std::string& textureKey; };
+    BatchKey batch{batch_key};
     if (sg.textures.count(batch.textureKey)) continue;
     render::TextureImage img;
     bool found = false;
@@ -2110,6 +2679,94 @@ bool VulkanRenderer::uploadSceneMesh(std::string& error) {
                             im.command_pool},
                            sg, sg.scene_set_layout, tex, tex.set,
                             error))
+      return false;
+  }
+  // Descriptor lookup by textureId for the frame loop.
+  std::uint32_t max_id = 0;
+  for (const auto& b : scene_mesh_.batches)
+    max_id = std::max(max_id, b.textureId);
+  for (const auto& b : scene_mesh_.instanceBatches)
+    max_id = std::max(max_id, b.textureId);
+  sg.texture_sets_by_id.assign(
+      scene_mesh_.batches.empty() && scene_mesh_.instanceBatches.empty()
+          ? 0 : max_id + 1, VK_NULL_HANDLE);
+  for (const auto& b : scene_mesh_.batches) {
+    auto it = sg.textures.find(b.textureKey);
+    if (it != sg.textures.end())
+      sg.texture_sets_by_id[b.textureId] = it->second.set;
+  }
+  for (const auto& b : scene_mesh_.instanceBatches) {
+    auto it = sg.textures.find(b.textureKey);
+    if (it != sg.textures.end())
+      sg.texture_sets_by_id[b.textureId] = it->second.set;
+  }
+  sg.visible.reserve(scene_mesh_.batches.size() +
+                     scene_mesh_.cells.size() * 4);
+  // Static geometry upload, once (see uploadStaticBuffer).
+  if (!uploadStaticBuffer(im.device, im.physical, im.graphics_queue,
+                          im.command_pool,
+                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                          scene_mesh_.vertices.data(),
+                          scene_mesh_.vertices.size() *
+                              sizeof(render::SceneVertex),
+                          sg.scene_vertices, error) ||
+      !uploadStaticBuffer(im.device, im.physical, im.graphics_queue,
+                          im.command_pool,
+                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                          scene_mesh_.indices.data(),
+                          scene_mesh_.indices.size() *
+                              sizeof(std::uint32_t),
+                          sg.scene_indices, error))
+    return false;
+  // Instanced boxes: unit-box template (same faces/winding/uv as
+  // the merged emitter) + static instance buffer, uploaded once.
+  if (!scene_mesh_.instances.empty()) {
+    if (sg.box_template_vertices.buffer == VK_NULL_HANDLE) {
+      render::SceneVertex tv[24]{};
+      std::uint32_t ti[36]{};
+      struct Face { float n[3]; int u, v; float s; };
+      static constexpr Face kF[6] = {{{1,0,0},2,1,1},{{-1,0,0},2,1,-1},
+          {{0,1,0},0,2,1},{{0,-1,0},0,2,-1},{{0,0,1},0,1,1},{{0,0,-1},0,1,-1}};
+      static constexpr float kC[4][2] = {{-1,-1},{1,-1},{1,1},{-1,1}};
+      int vi = 0, ii = 0;
+      for (const Face& f : kF) {
+        int na = f.n[0] ? 0 : (f.n[1] ? 1 : 2);
+        std::uint32_t base = std::uint32_t(vi);
+        for (auto& cn : kC) {
+          float l[3]; l[na] = f.s * 0.5f;
+          l[f.u] = cn[0] * 0.5f; l[f.v] = cn[1] * 0.5f;
+          tv[vi].pos[0] = l[0]; tv[vi].pos[1] = l[1]; tv[vi].pos[2] = l[2];
+          tv[vi].setNormal(f.n[0], f.n[1], f.n[2]);
+          tv[vi].uv[0] = cn[0] * 0.5f + 0.5f;
+          tv[vi].uv[1] = cn[1] * 0.5f + 0.5f;
+          tv[vi].setColor(255, 255, 255, 255);
+          vi++;
+        }
+        bool flip = (na != 2) != (f.s < 0);
+        if (!flip) { ti[ii++]=base; ti[ii++]=base+1; ti[ii++]=base+2;
+                     ti[ii++]=base; ti[ii++]=base+2; ti[ii++]=base+3; }
+        else { ti[ii++]=base; ti[ii++]=base+2; ti[ii++]=base+1;
+               ti[ii++]=base; ti[ii++]=base+3; ti[ii++]=base+2; }
+      }
+      if (!uploadStaticBuffer(im.device, im.physical, im.graphics_queue,
+                              im.command_pool,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, tv,
+                              sizeof(tv), sg.box_template_vertices,
+                              error) ||
+          !uploadStaticBuffer(im.device, im.physical, im.graphics_queue,
+                              im.command_pool,
+                              VK_BUFFER_USAGE_INDEX_BUFFER_BIT, ti,
+                              sizeof(ti), sg.box_template_indices,
+                              error))
+        return false;
+    }
+    if (!uploadStaticBuffer(im.device, im.physical, im.graphics_queue,
+                            im.command_pool,
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                            scene_mesh_.instances.data(),
+                            scene_mesh_.instances.size() *
+                                sizeof(render::BoxInstance),
+                            sg.box_instances, error))
       return false;
   }
   return true;
@@ -2182,22 +2839,21 @@ bool VulkanRenderer::uploadCharacter(std::string& error) {
     writes[1].pBufferInfo = &buffer_info;
     vkUpdateDescriptorSets(im.device, 2, writes, 0, nullptr);
   }
-  if (!ensureDynamicBuffer(im.device, im.physical,
-                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                           character_mesh_.vertices.size() *
-                               sizeof(render::SkinnedVertex),
-                           sg.char_vertices, error) ||
-      !ensureDynamicBuffer(im.device, im.physical,
-                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                           character_mesh_.indices.size() *
-                               sizeof(std::uint32_t),
-                           sg.char_indices, error))
+  if (!uploadStaticBuffer(im.device, im.physical, im.graphics_queue,
+                          im.command_pool,
+                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                          character_mesh_.vertices.data(),
+                          character_mesh_.vertices.size() *
+                              sizeof(render::SkinnedVertex),
+                          sg.char_vertices, error) ||
+      !uploadStaticBuffer(im.device, im.physical, im.graphics_queue,
+                          im.command_pool,
+                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                          character_mesh_.indices.data(),
+                          character_mesh_.indices.size() *
+                              sizeof(std::uint32_t),
+                          sg.char_indices, error))
     return false;
-  std::memcpy(sg.char_vertices.mapped, character_mesh_.vertices.data(),
-              character_mesh_.vertices.size() *
-                  sizeof(render::SkinnedVertex));
-  std::memcpy(sg.char_indices.mapped, character_mesh_.indices.data(),
-              character_mesh_.indices.size() * sizeof(std::uint32_t));
   sg.atlas_uploaded = true;
   sg.char_uploaded = true;
   return true;
@@ -2206,6 +2862,8 @@ bool VulkanRenderer::uploadCharacter(std::string& error) {
 int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   Impl& im = *impl_;
   if (state_ == State::Unavailable) return kDrawUnavailable;
+  if (device_lost_ && !recoverDeviceLost())
+    return state_ == State::Unavailable ? kDrawUnavailable : kDrawError;
   if (!scene_mesh_set_) return kDrawNotReady;
   if (state_ != State::Ready || im.swapchain == VK_NULL_HANDLE)
     return state_ == State::Error ? kDrawError : kDrawNotReady;
@@ -2213,6 +2871,10 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   if (im.swapchain_dirty) {
     VkFormat old_format = im.swapchain_format;
     if (!createSwapchain(error)) {
+      if (error.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
+        handleDeviceLost("vkCreateSwapchainKHR");
+        return kDrawError;
+      }
       state_ = State::Error;
       status_detail_ = "swapchain recreate: " + error;
       return kDrawError;
@@ -2228,9 +2890,15 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   }
   if (im.scene_gpu == nullptr ||
       im.scene_gpu->scene_pipeline == VK_NULL_HANDLE ||
+      im.scene_gpu->scene_nocull_pipeline == VK_NULL_HANDLE ||
+      im.scene_gpu->instanced_pipeline == VK_NULL_HANDLE ||
       im.scene_gpu->skinned_pipeline == VK_NULL_HANDLE)
     crash::breadcrumb("drawSceneFrame: createSceneResources");
   if (!createSceneResources(error)) {
+    if (error.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
+      handleDeviceLost("scene resource creation");
+      return kDrawError;
+    }
     // Sampler/descriptor/layout/pipeline creation was rejected by
     // the driver. Retrying every frame cannot fix that; release
     // the surface and let the CPU fallback frame explain instead
@@ -2241,55 +2909,46 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   auto& sg = *im.scene_gpu;
   if (scene_dirty_) crash::breadcrumb("drawSceneFrame: uploadSceneMesh");
   if (scene_dirty_ && !uploadSceneMesh(error)) {
+    if (error.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
+      handleDeviceLost("scene upload");
+      return kDrawError;
+    }
     status_detail_ = "scene upload: " + error;
     return kDrawError;
   }
+  scene_dirty_ = false;  // static buffers now resident on GPU
   if (character_dirty_ && character_set_)
     crash::breadcrumb("drawSceneFrame: uploadCharacter");
   if (character_dirty_ && character_set_ && !uploadCharacter(error)) {
+    if (error.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
+      handleDeviceLost("character upload");
+      return kDrawError;
+    }
     status_detail_ = "character upload: " + error;
     return kDrawError;
   }
   character_dirty_ = false;
 
   const std::size_t slot = im.frame_index;
-  if (vkWaitForFences(im.device, 1, &im.in_flight[slot], VK_TRUE,
-                      1000000000ull) != VK_SUCCESS) {
-    status_detail_ = "frame fence timeout (GPU hung?)";
+  VkResult r = vkWaitForFences(im.device, 1, &im.in_flight[slot],
+                               VK_TRUE, kFrameWaitTimeoutNs);
+  if (r == VK_TIMEOUT) {
+    status_detail_ = "frame fence busy; frame dropped";
+    return kDrawNotReady;  // per-slot buffers untouched, retry next tick
+  }
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkWaitForFences");
     return kDrawError;
   }
-
-  // Rewrite this slot's dynamic buffers (fence waited: GPU is done
-  // with them). Scene mesh re-uploads only when it changed.
-  if (scene_dirty_) {
-    if (!ensureDynamicBuffer(im.device, im.physical,
-                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                             scene_mesh_.vertices.size() *
-                                 sizeof(render::SceneVertex),
-                             sg.scene_vertices[slot], error) ||
-        !ensureDynamicBuffer(im.device, im.physical,
-                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                             scene_mesh_.indices.size() *
-                                 sizeof(std::uint32_t),
-                             sg.scene_indices[slot], error)) {
-      status_detail_ = "scene buffer: " + error;
-      return kDrawError;
-    }
-    if (!scene_mesh_.vertices.empty())
-      std::memcpy(sg.scene_vertices[slot].mapped,
-                  scene_mesh_.vertices.data(),
-                  scene_mesh_.vertices.size() *
-                      sizeof(render::SceneVertex));
-    if (!scene_mesh_.indices.empty())
-      std::memcpy(sg.scene_indices[slot].mapped,
-                  scene_mesh_.indices.data(),
-                  scene_mesh_.indices.size() * sizeof(std::uint32_t));
-    // The other slot still holds the previous mesh; force its
-    // rewrite next frame by keeping the dirty flag for one more
-    // slot cycle via a countdown in Impl.
-    if (im.scene_dirty_slots == 0) im.scene_dirty_slots = kFramesInFlight;
-    if (--im.scene_dirty_slots == 0) scene_dirty_ = false;
+  if (r != VK_SUCCESS) {
+    state_ = State::Error;
+    status_detail_ = std::string("vkWaitForFences: ") + resultName(r);
+    return kDrawError;
   }
+  im.fence_pending[slot] = false;
+
+  // Dynamic per-slot buffers only (bones / CPU characters /
+  // indirect commands); static scene geometry is already resident.
   bool draw_character = frame.hasCharacter && character_set_ &&
                         sg.char_uploaded;
   bool gpu_skin = draw_character && frame.gpuSkinning &&
@@ -2303,7 +2962,7 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
       return kDrawError;
     }
     std::memcpy(sg.bones_ubo[slot].mapped, frame.bones->data(),
-                sizeof(float) * render::kMaxGpuJoints * 16);
+                sizeof(float) * 16 * std::min(character_mesh_.joints, render::kMaxGpuJoints));
   }
   bool cpu_skin = draw_character && !gpu_skin &&
                   sg.atlas.set != VK_NULL_HANDLE &&
@@ -2311,6 +2970,8 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
                   frame.cpuCharIndices != nullptr &&
                   !frame.cpuCharIndices->empty();
   if (cpu_skin) {
+    const bool cpu_idx_ready = sg.cpu_char_indices[slot].buffer != VK_NULL_HANDLE &&
+        sg.cpu_char_indices[slot].capacity >= frame.cpuCharIndices->size()*sizeof(std::uint32_t);
     if (!ensureDynamicBuffer(im.device, im.physical,
                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                              frame.cpuCharVertices->size() *
@@ -2328,7 +2989,7 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
                 frame.cpuCharVertices->data(),
                 frame.cpuCharVertices->size() *
                     sizeof(render::SceneVertex));
-    std::memcpy(sg.cpu_char_indices[slot].mapped,
+    if (!cpu_idx_ready) std::memcpy(sg.cpu_char_indices[slot].mapped,
                 frame.cpuCharIndices->data(),
                 frame.cpuCharIndices->size() * sizeof(std::uint32_t));
   }
@@ -2360,14 +3021,39 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
                 frame.remoteIndices->size() * sizeof(std::uint32_t));
   }
 
+  // Reset+begin BEFORE acquiring (see drawFrame): recording failure
+  // leaks no image/semaphore and the fence stays signaled.
+  VkCommandBuffer cmd = im.command_buffers[slot];
+  r = vkResetCommandBuffer(cmd, 0);
+  if (r == VK_SUCCESS) {
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    r = vkBeginCommandBuffer(cmd, &begin);
+  }
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkBeginCommandBuffer");
+    return kDrawError;
+  }
+  if (r != VK_SUCCESS) {
+    state_ = State::Error;
+    status_detail_ =
+        std::string("command buffer begin: ") + resultName(r);
+    return kDrawError;
+  }
+
   std::uint32_t image_index = 0;
-  VkResult r = vkAcquireNextImageKHR(im.device, im.swapchain, 1000000000ull,
-                                     im.image_available[slot],
-                                     VK_NULL_HANDLE, &image_index);
-  if (r == VK_TIMEOUT) return kDrawNotReady;
+  r = vkAcquireNextImageKHR(im.device, im.swapchain,
+                            kFrameWaitTimeoutNs,
+                            im.image_available[slot], VK_NULL_HANDLE,
+                            &image_index);
+  if (r == VK_TIMEOUT || r == VK_NOT_READY) return kDrawNotReady;
   if (r == VK_ERROR_OUT_OF_DATE_KHR) {
     im.swapchain_dirty = true;
     return kDrawNotReady;
+  }
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkAcquireNextImageKHR");
+    return kDrawError;
   }
   if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
     state_ = State::Error;
@@ -2376,13 +3062,6 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
     return kDrawError;
   }
   if (r == VK_SUBOPTIMAL_KHR) im.swapchain_dirty = true;
-
-  vkResetFences(im.device, 1, &im.in_flight[slot]);
-  VkCommandBuffer cmd = im.command_buffers[slot];
-  vkResetCommandBuffer(cmd, 0);
-  VkCommandBufferBeginInfo begin{};
-  begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  vkBeginCommandBuffer(cmd, &begin);
   VkClearValue clears[2]{};
   clears[0].color = {{frame.skyColor[0], frame.skyColor[1],
                       frame.skyColor[2], frame.skyColor[3]}};
@@ -2416,44 +3095,137 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   push.params[3] = 0.f;
 
   std::size_t triangles = 0;
-  if (!scene_mesh_.indices.empty() &&
-      sg.scene_vertices[slot].buffer != VK_NULL_HANDLE) {
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                      sg.scene_pipeline);
-    VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(cmd, 0, 1, &sg.scene_vertices[slot].buffer,
-                           &offset);
-    vkCmdBindIndexBuffer(cmd, sg.scene_indices[slot].buffer, 0,
-                         VK_INDEX_TYPE_UINT32);
-    vkCmdPushConstants(cmd, sg.scene_pipeline_layout,
-                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
-    // Frustum-cull spatial cells: identical visible geometry,
-    // off-screen cells are not vertex-processed at all. (Before:
-    // the whole loaded area -- 100k+ tris on FarmVerse -- was
-    // drawn every frame regardless of camera direction.)
+  {
+    // Big-engine draw list: frustum-cull pre-sorted spatial cells,
+    // group by textureId, one descriptor bind + one indirect draw
+    // per texture for merged geometry and one instanced indirect
+    // draw per texture for plain boxes. Scratch capacity retained:
+    // no per-frame allocation, sorting, or string compares.
     const render::Frustum frustum =
         render::frustumFromViewProj(frame.viewProj);
-    const std::string* boundTex = nullptr;
-    auto drawBatch = [&](const render::SceneBatch& batch) {
-      auto it = sg.textures.find(batch.textureKey);
-      if (it == sg.textures.end() || it->second.set == VK_NULL_HANDLE)
-        return;
-      if (boundTex == nullptr || *boundTex != batch.textureKey) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                sg.scene_pipeline_layout, 0, 1,
-                                &it->second.set, 0, nullptr);
-        boundTex = &batch.textureKey;
-      }
-      vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.firstIndex, 0, 0);
-      triangles += batch.indexCount / 3;
-    };
+    auto& visible = sg.visible;
+    auto& visible_inst = sg.visible_instances;
+    visible.clear();
+    visible_inst.clear();
     if (!scene_mesh_.cells.empty()) {
-      for (const auto& cell : scene_mesh_.cells) {
-        if (!render::cellVisible(frustum, cell)) continue;
-        for (const auto& batch : cell.batches) drawBatch(batch);
+      auto& cells = sg.visible_cells;
+      cells.clear();
+      for (const auto& cell : scene_mesh_.cells)
+        if (render::cellVisible(frustum, cell)) cells.push_back(&cell);
+      for (std::uint32_t id = 0; id < sg.texture_sets_by_id.size();
+           id++) {
+        for (const auto* cell : cells)
+          for (const auto& batch : cell->batches) {
+            if (batch.textureId < id) continue;
+            if (batch.textureId > id) break;
+            visible.push_back(&batch);
+          }
+        for (const auto* cell : cells)
+          for (const auto& batch : cell->instanceBatches) {
+            if (batch.textureId < id) continue;
+            if (batch.textureId > id) break;
+            visible_inst.push_back(&batch);
+          }
       }
     } else {
-      for (const auto& batch : scene_mesh_.batches) drawBatch(batch);
+      for (const auto& batch : scene_mesh_.batches) visible.push_back(&batch);
+      for (const auto& batch : scene_mesh_.instanceBatches)
+        visible_inst.push_back(&batch);
+    }
+    std::string ierr;
+    const std::size_t total_cmds = visible.size() + visible_inst.size();
+    if (total_cmds > 0 && ensureDynamicBuffer(
+            im.device, im.physical, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            total_cmds * sizeof(VkDrawIndexedIndirectCommand),
+            sg.indirect[slot], ierr)) {
+      auto* cmds = static_cast<VkDrawIndexedIndirectCommand*>(
+          sg.indirect[slot].mapped);
+      for (std::size_t i = 0; i < visible.size(); i++) {
+        cmds[i] = {visible[i]->indexCount, 1, visible[i]->firstIndex, 0, 0};
+        triangles += visible[i]->indexCount / 3;
+      }
+      for (std::size_t i = 0; i < visible_inst.size(); i++) {
+        cmds[visible.size() + i] = {36, visible_inst[i]->instanceCount,
+                                    0, 0, visible_inst[i]->firstInstance};
+        triangles += std::size_t(visible_inst[i]->instanceCount) * 12;
+      }
+      auto draw_grouped = [&](auto& list, std::size_t cmd_base,
+                              auto instanced_tag) {
+        constexpr bool instanced = decltype(instanced_tag)::value;
+        std::size_t i = 0;
+        while (i < list.size()) {
+          std::size_t j = i;
+          while (j < list.size() &&
+                 list[j]->textureId == list[i]->textureId) j++;
+          VkDescriptorSet set = list[i]->textureId <
+                  sg.texture_sets_by_id.size()
+              ? sg.texture_sets_by_id[list[i]->textureId]
+              : VK_NULL_HANDLE;
+          if (set != VK_NULL_HANDLE) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    sg.scene_pipeline_layout, 0, 1,
+                                    &set, 0, nullptr);
+            bool direct_instanced = false;
+            if constexpr (instanced)
+              direct_instanced = !im.draw_indirect_first_instance;
+            if (direct_instanced) {
+              // Indirect firstInstance needs its feature; a direct
+              // draw's firstInstance does not.
+              if constexpr (instanced)
+                for (std::size_t k = i; k < j; k++)
+                  vkCmdDrawIndexed(cmd, 36, list[k]->instanceCount, 0,
+                                   0, list[k]->firstInstance);
+            } else if (im.multi_draw_indirect) {
+              vkCmdDrawIndexedIndirect(
+                  cmd, sg.indirect[slot].buffer,
+                  VkDeviceSize((cmd_base + i) *
+                               sizeof(VkDrawIndexedIndirectCommand)),
+                  std::uint32_t(j - i),
+                  sizeof(VkDrawIndexedIndirectCommand));
+            } else {
+              // drawCount > 1 needs multiDrawIndirect; one indirect
+              // command at a time is always legal.
+              for (std::size_t k = i; k < j; k++)
+                vkCmdDrawIndexedIndirect(
+                    cmd, sg.indirect[slot].buffer,
+                    VkDeviceSize((cmd_base + k) *
+                                 sizeof(VkDrawIndexedIndirectCommand)),
+                    1, sizeof(VkDrawIndexedIndirectCommand));
+            }
+          }
+          i = j;
+        }
+      };
+      if (!visible.empty() &&
+          sg.scene_vertices.buffer != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          sg.scene_pipeline);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &sg.scene_vertices.buffer,
+                               &offset);
+        vkCmdBindIndexBuffer(cmd, sg.scene_indices.buffer, 0,
+                             VK_INDEX_TYPE_UINT32);
+        vkCmdPushConstants(cmd, sg.scene_pipeline_layout,
+                           VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push),
+                           &push);
+        draw_grouped(visible, 0, std::false_type{});
+      }
+      if (!visible_inst.empty() &&
+          sg.box_instances.buffer != VK_NULL_HANDLE &&
+          sg.box_template_vertices.buffer != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          sg.instanced_pipeline);
+        VkBuffer buffers[2] = {sg.box_template_vertices.buffer,
+                               sg.box_instances.buffer};
+        VkDeviceSize offsets[2] = {0, 0};
+        vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+        vkCmdBindIndexBuffer(cmd, sg.box_template_indices.buffer, 0,
+                             VK_INDEX_TYPE_UINT32);
+        vkCmdPushConstants(cmd, sg.scene_pipeline_layout,
+                           VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push),
+                           &push);
+        draw_grouped(visible_inst, visible.size(), std::true_type{});
+      }
     }
   }
   if (gpu_skin) {
@@ -2486,7 +3258,7 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
     }
   } else if (cpu_skin) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                      sg.scene_pipeline);
+                      sg.scene_nocull_pipeline);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &sg.cpu_char_vertices[slot].buffer,
                            &offset);
@@ -2510,7 +3282,7 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
     // Remote vertices are world-space like the CPU local character:
     // scene pipeline + character atlas, view-projection push only.
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                      sg.scene_pipeline);
+                      sg.scene_nocull_pipeline);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &sg.remote_vertices[slot].buffer,
                            &offset);
@@ -2527,8 +3299,32 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
     remotes_drawn = frame.remoteCount;
   }
   vkCmdEndRenderPass(cmd);
-  vkEndCommandBuffer(cmd);
+  r = vkEndCommandBuffer(cmd);
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkEndCommandBuffer");
+    return kDrawError;
+  }
+  if (r != VK_SUCCESS) {
+    state_ = State::Error;
+    im.swapchain_dirty = true;  // recover acquired image/semaphore
+    status_detail_ =
+        std::string("vkEndCommandBuffer: ") + resultName(r);
+    return kDrawError;
+  }
 
+  // Reset the fence only now, immediately before submit (see
+  // drawFrame): earlier failures leave it signaled.
+  r = vkResetFences(im.device, 1, &im.in_flight[slot]);
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkResetFences");
+    return kDrawError;
+  }
+  if (r != VK_SUCCESS) {
+    state_ = State::Error;
+    im.swapchain_dirty = true;
+    status_detail_ = std::string("vkResetFences: ") + resultName(r);
+    return kDrawError;
+  }
   VkPipelineStageFlags wait_stage =
       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   VkSubmitInfo submit{};
@@ -2541,11 +3337,22 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   submit.signalSemaphoreCount = 1;
   submit.pSignalSemaphores = &im.render_finished[image_index];
   r = vkQueueSubmit(im.graphics_queue, 1, &submit, im.in_flight[slot]);
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkQueueSubmit");
+    return kDrawError;
+  }
   if (r != VK_SUCCESS) {
+    if (vkQueueSubmit(im.graphics_queue, 0, nullptr,
+                      im.in_flight[slot]) != VK_SUCCESS) {
+      handleDeviceLost("vkQueueSubmit (fence recovery)");
+      return kDrawError;
+    }
     state_ = State::Error;
+    im.swapchain_dirty = true;  // acquired image was never presented
     status_detail_ = std::string("vkQueueSubmit: ") + resultName(r);
     return kDrawError;
   }
+  im.fence_pending[slot] = true;
   VkPresentInfoKHR present{};
   present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
   present.waitSemaphoreCount = 1;
@@ -2554,6 +3361,10 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
   present.pSwapchains = &im.swapchain;
   present.pImageIndices = &image_index;
   r = vkQueuePresentKHR(im.present_queue, &present);
+  if (r == VK_ERROR_DEVICE_LOST) {
+    handleDeviceLost("vkQueuePresentKHR");
+    return kDrawError;
+  }
   if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
     im.swapchain_dirty = true;
   } else if (r != VK_SUCCESS) {
@@ -2562,10 +3373,12 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
     return kDrawError;
   }
   im.frame_index = (slot + 1) % kFramesInFlight;
-  if (presented_frames_ == 0)
-    crash::breadcrumb("drawSceneFrame: first frame presented");
-  ++presented_frames_;
-  char buf[320];
+  if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+    if (presented_frames_ == 0)
+      crash::breadcrumb("drawSceneFrame: first frame presented");
+    ++presented_frames_;
+  }
+  if (presented_frames_ % 30 == 0) { char buf[320];
   std::snprintf(buf, sizeof(buf),
                 "scene: %zu boxes, %zu texture batches, %zu tris, "
                 "character %s%s, remotes %d",
@@ -2576,7 +3389,7 @@ int VulkanRenderer::drawSceneFrame(const SceneFrame& frame) {
                     ? " (fallback atlas)"
                     : "",
                 remotes_drawn);
-  last_scene_status_ = buf;
+  last_scene_status_ = buf; }
   return kDrawOk;
 }
 

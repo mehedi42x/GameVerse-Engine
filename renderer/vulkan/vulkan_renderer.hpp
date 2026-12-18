@@ -29,6 +29,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gv/scene_render.hpp"
@@ -71,6 +72,15 @@ class VulkanRenderer {
     // CPU-skinned vertices (world space) + indices; CPU path only.
     const std::vector<render::SceneVertex>* cpuCharVertices = nullptr;
     const std::vector<std::uint32_t>* cpuCharIndices = nullptr;
+    // Remote players: CPU-skinned copies of the protected mesh
+    // appended into one world-space vertex/index set by the host
+    // (room snapshots via jni_bridge), drawn with the character
+    // atlas through the textured scene pipeline alongside the
+    // local character (either skinning path). remoteCount is the
+    // number of copies appended, for the status line.
+    const std::vector<render::SceneVertex>* remoteVertices = nullptr;
+    const std::vector<std::uint32_t>* remoteIndices = nullptr;
+    int remoteCount = 0;
   };
 
   VulkanRenderer();
@@ -94,6 +104,16 @@ class VulkanRenderer {
   int drawSceneFrame(const SceneFrame& frame);
   // Full teardown (device idle, all objects destroyed).
   void shutdown();
+
+  // Disk path for the VkPipelineCache blob (app cache dir). Set
+  // before attach(); the cache is loaded (header-validated against
+  // this device/driver) when the logical device exists and saved
+  // back after pipeline creation + on shutdown, so shader compile
+  // stutter happens once per driver/app version, not every launch.
+  // Empty path = in-memory cache only.
+  void setPipelineCachePath(std::string path) {
+    pipeline_cache_path_ = std::move(path);
+  }
 
   // Replace the scene mesh + its textures (one TextureImage per
   // batch textureKey; missing keys get the procedural texture).
@@ -122,6 +142,11 @@ class VulkanRenderer {
   // Creation helpers (defined in the .cpp). Each returns false with a
   // human-readable reason in `error` and leaves no half-owned handles
   // that detach()/shutdown() cannot clean up.
+  // Lazily create the shared pipeline cache in Impl (disk-loaded
+  // when a valid blob exists). Failure leaves it null; pipeline
+  // creation then proceeds uncached instead of failing the frame.
+  void ensurePipelineCache();
+  void savePipelineCache();
   bool createSwapchain(std::string& error);
   bool createPipeline(std::string& error);
   bool createBuffers(std::string& error);
@@ -136,6 +161,15 @@ class VulkanRenderer {
   // layer draws its CPU fallback frame (lockCanvas) instead of an
   // error panel over a Vulkan-owned surface.
   void enterCpuFallback(const std::string& reason);
+  // VK_ERROR_DEVICE_LOST: stop submitting, tear down every device
+  // object (window + CPU scene/character data kept), surface the
+  // reason in status(). recoverDeviceLost() re-attaches (new logical
+  // device + swapchain, GPU re-upload) on the next draw call, up to
+  // a bounded number of attempts, then CPU fallback. Both return
+  // false when the caller must not submit this frame.
+  bool handleDeviceLost(const char* where);
+  bool recoverDeviceLost();
+  void teardownDeviceObjects();
 
   Impl* impl_;  // Vulkan handles; defined in the .cpp
   State state_ = State::Uninitialized;
@@ -157,6 +191,9 @@ class VulkanRenderer {
   bool character_dirty_ = false;
   bool atlas_is_real_ = false;
   std::string last_scene_status_;  // what the last scene frame drew
+  std::string pipeline_cache_path_;  // empty = in-memory cache only
+  bool device_lost_ = false;
+  int device_lost_recoveries_ = 0;
 };
 
 }  // namespace gv::host

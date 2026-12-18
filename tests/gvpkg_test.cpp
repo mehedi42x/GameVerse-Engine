@@ -5,6 +5,20 @@
 // layout proof between the TypeScript converter and the C++ reader.
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+// Always-on check: assert() is compiled out under NDEBUG (Release), which
+// would silently drop side effects inside assert(...) and skip the test.
+// GV_CHECK always evaluates its condition exactly once and aborts on failure.
+#define GV_CHECK(cond)                                                     \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
+      std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, \
+                   #cond);                                                 \
+      std::abort();                                                        \
+    }                                                                      \
+  } while (0)
+
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -156,22 +170,22 @@ struct FakeStore : gv::cloud::IPackageStore {
 int main(int argc, char** argv) {
   TestHash hash;
   // SHA-256 known vector, so the test hash itself is trustworthy.
-  assert(hash.sha256Hex(bytesOf("abc")) ==
+  GV_CHECK(hash.sha256Hex(bytesOf("abc")) ==
          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 
   const auto container = buildContainer(hash);
   const auto pkg = gv::gvpkg::parse(container);
-  assert(pkg.ok);
-  assert(pkg.assets.size() == 1 && pkg.assets[0].path == "scene.json");
-  assert(pkg.manifestJson().find("\"gameId\":\"demo\"") != std::string_view::npos);
+  GV_CHECK(pkg.ok);
+  GV_CHECK(pkg.assets.size() == 1 && pkg.assets[0].path == "scene.json");
+  GV_CHECK(pkg.manifestJson().find("\"gameId\":\"demo\"") != std::string_view::npos);
   std::string error;
-  assert(gv::cloud::verifyNativePackage(container, hash, error));
+  GV_CHECK(gv::cloud::verifyNativePackage(container, hash, error));
 
   auto tampered = container;
   tampered[tampered.size() - gv::gvpkg::kTrailerSize - 1] ^= 0xff;
-  assert(!gv::cloud::verifyNativePackage(tampered, hash, error));
-  assert(!gv::gvpkg::parse(std::span<const std::uint8_t>(container).first(80)).ok);
-  assert(!gv::gvpkg::isNativePackage(bytesOf("{\"format\":1}")));
+  GV_CHECK(!gv::cloud::verifyNativePackage(tampered, hash, error));
+  GV_CHECK(!gv::gvpkg::parse(std::span<const std::uint8_t>(container).first(80)).ok);
+  GV_CHECK(!gv::gvpkg::isNativePackage(bytesOf("{\"format\":1}")));
 
   // Cloud policy: install, up-to-date, resume, wrong-offset, no-hash.
   gv::cloud::RemoteManifest manifest;
@@ -186,51 +200,89 @@ int main(int argc, char** argv) {
   {
     FakeTransport transport; transport.body = container;
     FakeStore store;
-    gv::cloud::CloudPackageClient client(transport, store, hash);
+    gv::cloud::CloudPackageClient client(transport, store, hash, {gv::cloud::SignaturePolicy::Optional, {}, nullptr});
     const auto r = client.ensureInstalled(manifest, nullptr, noCancel);
-    assert(r.ok && r.state == gv::cloud::DownloadState::Installed);
+    GV_CHECK(r.ok && r.state == gv::cloud::DownloadState::Installed);
     const auto again = client.ensureInstalled(manifest, nullptr, noCancel);
-    assert(again.ok && again.state == gv::cloud::DownloadState::UpToDate);
+    GV_CHECK(again.ok && again.state == gv::cloud::DownloadState::UpToDate);
   }
   {
     // Resume from a partial: transport must be asked from the exact size.
     FakeTransport transport; transport.body = container;
     FakeStore store;
     store.partials["demo@1.0.0"].assign(container.begin(), container.begin() + 100);
-    gv::cloud::CloudPackageClient client(transport, store, hash);
-    assert(client.ensureInstalled(manifest, nullptr, noCancel).ok);
+    gv::cloud::CloudPackageClient client(transport, store, hash, {gv::cloud::SignaturePolicy::Optional, {}, nullptr});
+    GV_CHECK(client.ensureInstalled(manifest, nullptr, noCancel).ok);
   }
   {
     FakeTransport transport; transport.body = container;
     transport.forceRangeStart = 0;  // lies about resume offset
     FakeStore store;
     store.partials["demo@1.0.0"].assign(container.begin(), container.begin() + 100);
-    gv::cloud::CloudPackageClient client(transport, store, hash);
+    gv::cloud::CloudPackageClient client(transport, store, hash, {gv::cloud::SignaturePolicy::Optional, {}, nullptr});
     const auto r = client.ensureInstalled(manifest, nullptr, noCancel);
-    assert(!r.ok && store.partials.count("demo@1.0.0") == 0);
+    GV_CHECK(!r.ok && store.partials.count("demo@1.0.0") == 0);
   }
   {
     auto noHash = manifest; noHash.contentHashHex.clear();
     FakeTransport transport; transport.body = container;
     FakeStore store;
-    gv::cloud::CloudPackageClient client(transport, store, hash);
-    assert(!client.ensureInstalled(noHash, nullptr, noCancel).ok);
+    gv::cloud::CloudPackageClient client(transport, store, hash, {gv::cloud::SignaturePolicy::Optional, {}, nullptr});
+    GV_CHECK(!client.ensureInstalled(noHash, nullptr, noCancel).ok);
     auto badHash = manifest; badHash.contentHashHex = std::string(64, '0');
-    assert(!client.ensureInstalled(badHash, nullptr, noCancel).ok);
-    assert(!store.cur.has_value());
+    GV_CHECK(!client.ensureInstalled(badHash, nullptr, noCancel).ok);
+    GV_CHECK(!store.cur.has_value());
+  }
+
+  {
+    struct FakeVerifier : gv::cloud::ISignatureVerifier {
+      bool verifyEd25519(const std::string&, const std::string& hashHex,
+                         const std::string& sigHex) override {
+        return sigHex == std::string(128, 'a') && hashHex.size() == 64;
+      }
+    } verifier;
+    const std::string key(64, 'b');
+    auto signedManifest = manifest;
+    signedManifest.signatureEd25519Hex = std::string(128, 'a');
+    signedManifest.signaturePublicKeyHex = key;
+    std::string sigError;
+    // Required + pinned + valid verifier passes; unsigned/unpinned/tampered fail.
+    GV_CHECK(gv::cloud::verifyManifestSignature(
+        signedManifest, {gv::cloud::SignaturePolicy::Required, {key}, &verifier}, sigError));
+    GV_CHECK(!gv::cloud::verifyManifestSignature(
+        manifest, {gv::cloud::SignaturePolicy::Required, {key}, &verifier}, sigError));
+    GV_CHECK(!gv::cloud::verifyManifestSignature(
+        signedManifest, {gv::cloud::SignaturePolicy::Required, {}, &verifier}, sigError));
+    auto tamperedSig = signedManifest;
+    tamperedSig.signatureEd25519Hex = std::string(128, 'c');
+    GV_CHECK(!gv::cloud::verifyManifestSignature(
+        tamperedSig, {gv::cloud::SignaturePolicy::Required, {key}, &verifier}, sigError));
+    FakeTransport transport; transport.body = container;
+    FakeStore store;
+    gv::cloud::CloudPackageClient client(
+        transport, store, hash,
+        {gv::cloud::SignaturePolicy::Required, {key}, &verifier});
+    GV_CHECK(client.ensureInstalled(signedManifest, nullptr, noCancel).ok);
+    FakeTransport transport2; transport2.body = container;
+    FakeStore store2;
+    gv::cloud::CloudPackageClient unsignedClient(
+        transport2, store2, hash,
+        {gv::cloud::SignaturePolicy::Required, {key}, &verifier});
+    GV_CHECK(!unsignedClient.ensureInstalled(manifest, nullptr, noCancel).ok);
+    GV_CHECK(!store2.cur.has_value());
   }
 
   if (argc > 1) {
     std::ifstream in(argv[1], std::ios::binary);
-    assert(in.good());
+    GV_CHECK(in.good());
     const std::vector<std::uint8_t> real((std::istreambuf_iterator<char>(in)),
                                          std::istreambuf_iterator<char>());
     const auto parsed = gv::gvpkg::parse(real);
-    assert(parsed.ok);
-    assert(gv::cloud::verifyNativePackage(real, hash, error));
+    GV_CHECK(parsed.ok);
+    GV_CHECK(gv::cloud::verifyNativePackage(real, hash, error));
     bool hasScene = false;
     for (const auto& a : parsed.assets) hasScene = hasScene || a.path == "scene.json";
-    assert(hasScene);
+    GV_CHECK(hasScene);
     std::cout << "real package ok: " << argv[1] << " bytes=" << real.size()
               << " assets=" << parsed.assets.size()
               << " manifest=" << parsed.manifestJson().substr(0, 120) << "...\n";

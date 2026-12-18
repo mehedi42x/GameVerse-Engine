@@ -84,7 +84,7 @@ inline bool isEventExport(const std::string& e) {
 }
 }  // namespace detail
 
-inline Validation validateModule(const ModuleDescriptor& m, Limits lim_in = {}) {
+inline Validation validateModule(const ModuleDescriptor& m, const Limits& lim_in = {}) {
   const Limits lim = clampLimits(lim_in);
   Validation v;
   auto err = [&](std::string e) { v.errors.push_back(std::move(e)); };

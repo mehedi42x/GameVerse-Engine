@@ -3,6 +3,20 @@
 // hand-built bytes; expected values are computed independently here.
 #undef NDEBUG
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
+// Always-on check: assert() is compiled out under NDEBUG (Release), which
+// would silently drop side effects inside assert(...) and skip the test.
+// GV_CHECK always evaluates its condition exactly once and aborts on failure.
+#define GV_CHECK(cond)                                                     \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
+      std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, \
+                   #cond);                                                 \
+      std::abort();                                                        \
+    }                                                                      \
+  } while (0)
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -178,19 +192,19 @@ static sandbox::ModuleManifest manifest(std::uint32_t caps = 0) {
 }
 static sandbox::interp::Interpreter loadOk(const Bytes& m,
                                            std::uint32_t caps = 0,
-                                           sandbox::Limits lim = {}) {
+                                           const sandbox::Limits& lim = {}) {
   sandbox::interp::Interpreter interp;
   auto st = interp.load(m.data(), m.size(), manifest(caps), lim);
-  assert(st == sandbox::WasmStatus::Ok);
-  assert(interp.loaded());
+  GV_CHECK(st == sandbox::WasmStatus::Ok);
+  GV_CHECK(interp.loaded());
   return interp;
 }
 static std::int32_t callOk(sandbox::interp::Interpreter& interp,
                            const char* name,
-                           std::vector<std::int32_t> args = {}) {
+                           const std::vector<std::int32_t>& args = {}) {
   auto r = interp.callExport(name, args.data(), args.size());
-  assert(r.status == sandbox::WasmStatus::Ok);
-  assert(r.fuel_used > 0);
+  GV_CHECK(r.status == sandbox::WasmStatus::Ok);
+  GV_CHECK(r.fuel_used > 0);
   return r.value;
 }
 
@@ -233,18 +247,18 @@ static void testWasmArithmeticAndControl() {
       {0x6C, 0x6A}, i32c(0xF0), {0x69, 0x6A}, i32c(1), {0x67, 0x6A},
       i32c(8), {0x68, 0x6B, 0x0B}})));
   auto interp = loadOk(mod.build());
-  assert(callOk(interp, "gv_on_start", {19, 23}) == 42);
-  assert(callOk(interp, "gv_on_start", {-5, 5}) == 0);
-  assert(callOk(interp, "gv_on_update", {100}) == 5050);
-  assert(callOk(interp, "gv_on_update", {0}) == 0);
-  assert(callOk(interp, "gv_on_collect", {-5}) == -1);
-  assert(callOk(interp, "gv_on_collect", {5}) == 1);
-  assert(callOk(interp, "gv_on_touch", {0}) == 10);
-  assert(callOk(interp, "gv_on_touch", {1}) == 20);
-  assert(callOk(interp, "gv_on_touch", {7}) == 30);
+  GV_CHECK(callOk(interp, "gv_on_start", {19, 23}) == 42);
+  GV_CHECK(callOk(interp, "gv_on_start", {-5, 5}) == 0);
+  GV_CHECK(callOk(interp, "gv_on_update", {100}) == 5050);
+  GV_CHECK(callOk(interp, "gv_on_update", {0}) == 0);
+  GV_CHECK(callOk(interp, "gv_on_collect", {-5}) == -1);
+  GV_CHECK(callOk(interp, "gv_on_collect", {5}) == 1);
+  GV_CHECK(callOk(interp, "gv_on_touch", {0}) == 10);
+  GV_CHECK(callOk(interp, "gv_on_touch", {1}) == 20);
+  GV_CHECK(callOk(interp, "gv_on_touch", {7}) == 30);
   // Non-exported defined functions are not callable by index/name.
   auto missing = interp.callExport("gv_on_nope", nullptr, 0);
-  assert(missing.status == sandbox::WasmStatus::NotFound);
+  GV_CHECK(missing.status == sandbox::WasmStatus::NotFound);
   // Arithmetic mix + select via a second module (exports are gv_on_*).
   Mod mod2;
   mod2.types = {{0, 1}, {1, 1}};
@@ -252,12 +266,12 @@ static void testWasmArithmeticAndControl() {
   mod2.exports = {{"gv_on_start", 0}, {"gv_on_update", 1}};
   mod2.codes = {mod.codes[5], mod.codes[4]};
   auto interp2 = loadOk(mod2.build());
-  assert(callOk(interp2, "gv_on_start") == 64);
-  assert(callOk(interp2, "gv_on_update", {1}) == 111);
-  assert(callOk(interp2, "gv_on_update", {0}) == 222);
+  GV_CHECK(callOk(interp2, "gv_on_start") == 64);
+  GV_CHECK(callOk(interp2, "gv_on_update", {1}) == 111);
+  GV_CHECK(callOk(interp2, "gv_on_update", {0}) == 222);
   std::int32_t one = 1;
   auto wrong_args = interp.callExport("gv_on_start", &one, 1);
-  assert(wrong_args.status == sandbox::WasmStatus::Denied);
+  GV_CHECK(wrong_args.status == sandbox::WasmStatus::Denied);
 }
 
 static void testWasmCallGlobalMemory() {
@@ -286,21 +300,21 @@ static void testWasmCallGlobalMemory() {
   // f5: OOB load at 65536 (past 1 page; valid after grow to 2)
   mod.codes.push_back(body(0, cat({i32c(65536), {0x28, 0x02, 0x00, 0x0B}})));
   auto interp = loadOk(mod.build());
-  assert(interp.memorySize() == 65536);
-  assert(interp.memoryCap() == 2 * 65536);
-  assert(callOk(interp, "gv_on_start") == 15);
-  assert(callOk(interp, "gv_on_start") == 20);  // state persists
-  assert(callOk(interp, "gv_on_update") == 0x56 + 'h');
+  GV_CHECK(interp.memorySize() == 65536);
+  GV_CHECK(interp.memoryCap() == 2 * 65536);
+  GV_CHECK(callOk(interp, "gv_on_start") == 15);
+  GV_CHECK(callOk(interp, "gv_on_start") == 20);  // state persists
+  GV_CHECK(callOk(interp, "gv_on_update") == 0x56 + 'h');
   std::uint8_t stored[4] = {};
-  assert(interp.readMemory(0, stored, 4));
-  assert(stored[0] == 0x78 && stored[3] == 0x12);  // little-endian
-  assert(!interp.readMemory(65535, stored, 4));     // host slice check
-  assert(callOk(interp, "gv_on_collect") == 1);     // size: 1 page
-  assert(callOk(interp, "gv_on_touch", {1}) == 1);  // grow -> old pages
-  assert(interp.memorySize() == 2 * 65536);
-  assert(callOk(interp, "gv_on_touch", {1}) == -1);        // declared max
-  assert(callOk(interp, "gv_on_touch", {1 << 20}) == -1);  // huge delta
-  assert(callOk(interp, "gv_on_collect") == 2);
+  GV_CHECK(interp.readMemory(0, stored, 4));
+  GV_CHECK(stored[0] == 0x78 && stored[3] == 0x12);  // little-endian
+  GV_CHECK(!interp.readMemory(65535, stored, 4));     // host slice check
+  GV_CHECK(callOk(interp, "gv_on_collect") == 1);     // size: 1 page
+  GV_CHECK(callOk(interp, "gv_on_touch", {1}) == 1);  // grow -> old pages
+  GV_CHECK(interp.memorySize() == 2 * 65536);
+  GV_CHECK(callOk(interp, "gv_on_touch", {1}) == -1);        // declared max
+  GV_CHECK(callOk(interp, "gv_on_touch", {1 << 20}) == -1);  // huge delta
+  GV_CHECK(callOk(interp, "gv_on_collect") == 2);
 }
 
 static void testWasmTrapsAndFuel() {
@@ -320,21 +334,21 @@ static void testWasmTrapsAndFuel() {
   mod.codes.push_back(body(0, cat({i32c(70000), {0x28, 0x02, 0x00, 0x0B}})));
   auto interp = loadOk(mod.build());
   auto r = interp.callExport("gv_on_start", nullptr, 0);
-  assert(r.status == sandbox::WasmStatus::Trap);
+  GV_CHECK(r.status == sandbox::WasmStatus::Trap);
   r = interp.callExport("gv_on_update", nullptr, 0);
-  assert(r.status == sandbox::WasmStatus::Trap);
+  GV_CHECK(r.status == sandbox::WasmStatus::Trap);
   r = interp.callExport("gv_on_collect", nullptr, 0, 1000);
-  assert(r.status == sandbox::WasmStatus::OutOfFuel);
-  assert(r.fuel_used == 1000);
+  GV_CHECK(r.status == sandbox::WasmStatus::OutOfFuel);
+  GV_CHECK(r.fuel_used == 1000);
   // Budget above the module limit is clamped, not widened: default
   // fuel is 200000, so an infinite loop still terminates.
   r = interp.callExport("gv_on_collect", nullptr, 0, 1ull << 40);
-  assert(r.status == sandbox::WasmStatus::OutOfFuel);
-  assert(r.fuel_used == sandbox::Limits{}.fuel);
+  GV_CHECK(r.status == sandbox::WasmStatus::OutOfFuel);
+  GV_CHECK(r.fuel_used == sandbox::Limits{}.fuel);
   r = interp.callExport("gv_on_touch", nullptr, 0);
-  assert(r.status == sandbox::WasmStatus::Trap);  // call depth
+  GV_CHECK(r.status == sandbox::WasmStatus::Trap);  // call depth
   // Instance survives traps and stays callable.
-  assert(interp.loaded());
+  GV_CHECK(interp.loaded());
 }
 
 static void testWasmHostImports() {
@@ -354,7 +368,7 @@ static void testWasmHostImports() {
   // No host bound: denied, not faked.
   std::int32_t arg = 5;
   auto r = interp.callExport("gv_on_start", &arg, 1);
-  assert(r.status == sandbox::WasmStatus::Denied);
+  GV_CHECK(r.status == sandbox::WasmStatus::Denied);
 
   int score = 100;
   std::string seen_message;
@@ -371,32 +385,32 @@ static void testWasmHostImports() {
     (void)argc;
     return false;  // anything else denied
   });
-  assert(callOk(interp, "gv_on_start", {7}) == 107);
-  assert(seen_message == "hello");
+  GV_CHECK(callOk(interp, "gv_on_start", {7}) == 107);
+  GV_CHECK(seen_message == "hello");
   // Host denial propagates as Denied.
   interp.setHost([](std::string_view, const std::int32_t*, std::size_t,
                     std::int32_t&, const std::uint8_t*, std::size_t) {
     return false;
   });
   r = interp.callExport("gv_on_start", &arg, 1);
-  assert(r.status == sandbox::WasmStatus::Denied);
+  GV_CHECK(r.status == sandbox::WasmStatus::Denied);
   // Host exception becomes a trap, never propagates.
   interp.setHost([](std::string_view, const std::int32_t*, std::size_t,
                     std::int32_t&, const std::uint8_t*, std::size_t) -> bool {
     throw 42;
   });
   r = interp.callExport("gv_on_start", &arg, 1);
-  assert(r.status == sandbox::WasmStatus::Trap);
+  GV_CHECK(r.status == sandbox::WasmStatus::Trap);
 }
 
 static void expectLoadFail(const Mod& mod, std::uint32_t caps = 0,
-                           sandbox::Limits lim = {}) {
+                           const sandbox::Limits& lim = {}) {
   Bytes m = mod.build();
   sandbox::interp::Interpreter interp;
-  assert(interp.load(m.data(), m.size(), manifest(caps), lim) ==
+  GV_CHECK(interp.load(m.data(), m.size(), manifest(caps), lim) ==
          sandbox::WasmStatus::InvalidModule);
-  assert(!interp.loaded());
-  assert(!interp.lastError().empty());
+  GV_CHECK(!interp.loaded());
+  GV_CHECK(!interp.lastError().empty());
 }
 static Mod simpleMod(Bytes code, int params = 0, int results = 1) {
   Mod mod;
@@ -478,31 +492,31 @@ static void testWasmRejected() {
   {
     sandbox::interp::Interpreter interp;
     Bytes junk{0x00, 'a', 's'};
-    assert(interp.load(junk.data(), junk.size(), manifest()) ==
+    GV_CHECK(interp.load(junk.data(), junk.size(), manifest()) ==
            sandbox::WasmStatus::InvalidModule);
-    assert(interp.load(nullptr, 0, manifest()) ==
+    GV_CHECK(interp.load(nullptr, 0, manifest()) ==
            sandbox::WasmStatus::InvalidModule);
   }
   // Failed load clears a previously loaded module (fail closed).
   {
     Mod good = simpleMod(cat({i32c(9), {0x0B}}));
     auto interp = loadOk(good.build());
-    assert(callOk(interp, "gv_on_start") == 9);
+    GV_CHECK(callOk(interp, "gv_on_start") == 9);
     Bytes junk{1, 2, 3};
-    assert(interp.load(junk.data(), junk.size(), manifest()) ==
+    GV_CHECK(interp.load(junk.data(), junk.size(), manifest()) ==
            sandbox::WasmStatus::InvalidModule);
-    assert(!interp.loaded());
+    GV_CHECK(!interp.loaded());
     auto r = interp.callExport("gv_on_start", nullptr, 0);
-    assert(r.status == sandbox::WasmStatus::NotFound);
+    GV_CHECK(r.status == sandbox::WasmStatus::NotFound);
   }
   // Host signature table agrees with the exact allowlist for i32 hosts
   // and rejects float/Vec3 hosts + unknown names.
   sandbox::interp::FuncType ft;
-  assert(sandbox::interp::hostSignature("message", ft) &&
+  GV_CHECK(sandbox::interp::hostSignature("message", ft) &&
          ft.params == 1 && ft.results == 0);
-  assert(!sandbox::interp::hostSignature("teleport", ft));
-  assert(!sandbox::interp::hostSignature("economy_mint_gvcoin", ft));
-  assert(!sandbox::interp::hostSignature("message ", ft));
+  GV_CHECK(!sandbox::interp::hostSignature("teleport", ft));
+  GV_CHECK(!sandbox::interp::hostSignature("economy_mint_gvcoin", ft));
+  GV_CHECK(!sandbox::interp::hostSignature("message ", ft));
 }
 
 // ---------------- Skinning ----------------
@@ -522,62 +536,62 @@ static SkinnedVertex vertex(Vec3 pos, Vec3 normal,
 static void testSkinningMatrices() {
   Mat4 id = Mat4::identity();
   Vec3 p = transformPoint(id, {1, 2, 3});
-  assert(near(p.x, 1) && near(p.y, 2) && near(p.z, 3));
+  GV_CHECK(near(p.x, 1) && near(p.y, 2) && near(p.z, 3));
   // multiply applies right operand first: T * R rotates then translates.
   const float kHalfPi = 1.57079632679f;
   Mat4 tr = multiply(Mat4::translation(10, 0, 0), Mat4::rotationZ(kHalfPi));
   p = transformPoint(tr, {1, 0, 0});  // (1,0,0)->(0,1,0)->(10,1,0)
-  assert(near(p.x, 10, 1e-4f) && near(p.y, 1, 1e-4f) && near(p.z, 0));
+  GV_CHECK(near(p.x, 10, 1e-4f) && near(p.y, 1, 1e-4f) && near(p.z, 0));
   // Inverse round-trips; singular rejected.
   Mat4 m = multiply(Mat4::translation(3, -2, 5),
                     multiply(Mat4::rotationY(0.7f), Mat4::scale(2, 2, 2)));
   Mat4 inv;
-  assert(inverse(m, inv));
+  GV_CHECK(inverse(m, inv));
   Mat4 should_be_id = multiply(m, inv);
   for (int i = 0; i < 16; ++i)
-    assert(near(should_be_id.m[i], id.m[i], 1e-4f));
+    GV_CHECK(near(should_be_id.m[i], id.m[i], 1e-4f));
   Mat4 singular = Mat4::scale(1, 0, 1);
   Mat4 untouched = Mat4::translation(9, 9, 9);
   Mat4 out = untouched;
-  assert(!inverse(singular, out));
-  assert(out.m[12] == 9);
+  GV_CHECK(!inverse(singular, out));
+  GV_CHECK(out.m[12] == 9);
   Mat4 nan_mat = id;
   nan_mat.m[0] = kNaN;
-  assert(!inverse(nan_mat, out));
-  assert(!nan_mat.isFinite());
+  GV_CHECK(!inverse(nan_mat, out));
+  GV_CHECK(!nan_mat.isFinite());
 
   // Hierarchy: root translated, child rotated; cycle/forward rejected.
   std::int32_t parents[2] = {-1, 0};
   Mat4 local[2] = {Mat4::translation(0, 5, 0), Mat4::rotationZ(kHalfPi)};
   Mat4 world[2];
-  assert(computeWorldMatrices(parents, local, 2, world) == GpuStatus::Ok);
+  GV_CHECK(computeWorldMatrices(parents, local, 2, world) == GpuStatus::Ok);
   p = transformPoint(world[1], {1, 0, 0});
-  assert(near(p.x, 0, 1e-4f) && near(p.y, 6, 1e-4f));
+  GV_CHECK(near(p.x, 0, 1e-4f) && near(p.y, 6, 1e-4f));
   std::int32_t cycle[2] = {1, 0};
-  assert(computeWorldMatrices(cycle, local, 2, world) ==
+  GV_CHECK(computeWorldMatrices(cycle, local, 2, world) ==
          GpuStatus::InvalidArgument);
   std::int32_t bad_parent[1] = {-2};
-  assert(computeWorldMatrices(bad_parent, local, 1, world) ==
+  GV_CHECK(computeWorldMatrices(bad_parent, local, 1, world) ==
          GpuStatus::InvalidArgument);
-  assert(computeWorldMatrices(parents, local, kMaxSkinJoints + 1, world) ==
+  GV_CHECK(computeWorldMatrices(parents, local, kMaxSkinJoints + 1, world) ==
          GpuStatus::QuotaExceeded);
 
   // Joint = world * inverseBind: identity world + bind offset cancels.
   Mat4 bind_world[1] = {Mat4::translation(0, 5, 0)};
   Mat4 inverse_bind[1];
-  assert(inverse(bind_world[0], inverse_bind[0]));
+  GV_CHECK(inverse(bind_world[0], inverse_bind[0]));
   Mat4 joint[1];
-  assert(computeJointMatrices(bind_world, inverse_bind, 1, joint) ==
+  GV_CHECK(computeJointMatrices(bind_world, inverse_bind, 1, joint) ==
          GpuStatus::Ok);
   p = transformPoint(joint[0], {1, 2, 3});  // bind pose: unchanged
-  assert(near(p.x, 1) && near(p.y, 2) && near(p.z, 3));
+  GV_CHECK(near(p.x, 1) && near(p.y, 2) && near(p.z, 3));
   // Packing is a checked column-major copy.
   float packed[16] = {};
-  assert(packJointMatrices(joint, 1, packed, 16) == GpuStatus::Ok);
-  assert(std::memcmp(packed, joint[0].m, sizeof(packed)) == 0);
-  assert(packJointMatrices(joint, 1, packed, 15) ==
+  GV_CHECK(packJointMatrices(joint, 1, packed, 16) == GpuStatus::Ok);
+  GV_CHECK(std::memcmp(packed, joint[0].m, sizeof(packed)) == 0);
+  GV_CHECK(packJointMatrices(joint, 1, packed, 15) ==
          GpuStatus::QuotaExceeded);
-  assert(packJointMatrices(nullptr, 1, packed, 16) ==
+  GV_CHECK(packJointMatrices(nullptr, 1, packed, 16) ==
          GpuStatus::InvalidArgument);
 }
 
@@ -586,102 +600,106 @@ static void testSkinningCpuReference() {
   Mat4 joints[2] = {Mat4::translation(10, 0, 0), Mat4::rotationZ(kHalfPi)};
   SkinnedResult out;
   // Single influence: pure translation, normal unchanged.
-  assert(skinVertex(vertex({1, 2, 3}, {0, 0, 1}, 0, 1.f), joints, 2, out));
-  assert(near(out.position.x, 11) && near(out.position.y, 2));
-  assert(near(out.normal.z, 1));
+  GV_CHECK(skinVertex(vertex({1, 2, 3}, {0, 0, 1}, 0, 1.f), joints, 2, out));
+  GV_CHECK(near(out.position.x, 11) && near(out.position.y, 2));
+  GV_CHECK(near(out.normal.z, 1));
   // 50/50 blend of translation and rotation (blended matrix):
   // M = 0.5*T(10,0,0) + 0.5*Rz90; p=(2,0,0) -> x=0.5*2+5=6? compute:
   // T*p=(12,0,0), R*p=(0,2,0); blended-matrix result = average = (6,1,0).
-  assert(skinVertex(vertex({2, 0, 0}, {1, 0, 0}, 0, 0.5f, 1, 0.5f),
+  GV_CHECK(skinVertex(vertex({2, 0, 0}, {1, 0, 0}, 0, 0.5f, 1, 0.5f),
                     joints, 2, out));
-  assert(near(out.position.x, 6, 1e-4f) && near(out.position.y, 1, 1e-4f));
+  GV_CHECK(near(out.position.x, 6, 1e-4f) && near(out.position.y, 1, 1e-4f));
   // Normal: mat3(M)*(1,0,0) = (0.5,0.5,0) normalised.
-  assert(near(out.normal.x, 0.70710678f, 1e-4f));
-  assert(near(out.normal.y, 0.70710678f, 1e-4f));
-  assert(near(out.normal.length(), 1.f, 1e-4f));
+  GV_CHECK(near(out.normal.x, 0.70710678f, 1e-4f));
+  GV_CHECK(near(out.normal.y, 0.70710678f, 1e-4f));
+  GV_CHECK(near(out.normal.length(), 1.f, 1e-4f));
   // Unnormalised weights (2,2) behave exactly like (0.5,0.5).
   SkinnedResult out2;
-  assert(skinVertex(vertex({2, 0, 0}, {1, 0, 0}, 0, 2.f, 1, 2.f),
+  GV_CHECK(skinVertex(vertex({2, 0, 0}, {1, 0, 0}, 0, 2.f, 1, 2.f),
                     joints, 2, out2));
-  assert(near(out2.position.x, out.position.x));
-  assert(near(out2.position.y, out.position.y));
+  GV_CHECK(near(out2.position.x, out.position.x));
+  GV_CHECK(near(out2.position.y, out.position.y));
   // Batch form.
   SkinnedVertex verts[2] = {vertex({0, 0, 0}, {0, 1, 0}, 0, 1.f),
                             vertex({1, 0, 0}, {0, 1, 0}, 1, 1.f)};
   SkinnedResult results[2];
-  assert(skinVertices(verts, 2, joints, 2, results) == GpuStatus::Ok);
-  assert(near(results[0].position.x, 10));
-  assert(near(results[1].position.y, 1, 1e-4f));
-  assert(skinVertices(verts, kMaxSkinnedVertices + 1, joints, 2, results) ==
+  GV_CHECK(skinVertices(verts, 2, joints, 2, results) == GpuStatus::Ok);
+  GV_CHECK(near(results[0].position.x, 10));
+  GV_CHECK(near(results[1].position.y, 1, 1e-4f));
+  GV_CHECK(skinVertices(verts, kMaxSkinnedVertices + 1, joints, 2, results) ==
          GpuStatus::QuotaExceeded);
-  assert(validateSkinnedMesh(verts, 2, 2) == GpuStatus::Ok);
+  GV_CHECK(validateSkinnedMesh(verts, 2, 2) == GpuStatus::Ok);
 
   // Invalid vertices are rejected, never skinned into garbage.
-  assert(!validateSkinnedVertex(vertex({0, 0, 0}, {0, 1, 0}, 5, 1.f), 2));
-  assert(!validateSkinnedVertex(vertex({0, 0, 0}, {0, 1, 0}, 0, 0.f), 2));
-  assert(!validateSkinnedVertex(
+  GV_CHECK(!validateSkinnedVertex(vertex({0, 0, 0}, {0, 1, 0}, 5, 1.f), 2));
+  GV_CHECK(!validateSkinnedVertex(vertex({0, 0, 0}, {0, 1, 0}, 0, 0.f), 2));
+  GV_CHECK(!validateSkinnedVertex(
       vertex({0, 0, 0}, {0, 1, 0}, 0, -0.5f, 1, 1.5f), 2));
-  assert(!validateSkinnedVertex(vertex({kNaN, 0, 0}, {0, 1, 0}, 0, 1.f), 2));
-  assert(!validateSkinnedVertex(vertex({0, 0, 0}, {0, 0, 0}, 0, 1.f), 2));
+  GV_CHECK(!validateSkinnedVertex(vertex({kNaN, 0, 0}, {0, 1, 0}, 0, 1.f), 2));
+  GV_CHECK(!validateSkinnedVertex(vertex({0, 0, 0}, {0, 0, 0}, 0, 1.f), 2));
   SkinnedVertex bad_weight = vertex({0, 0, 0}, {0, 1, 0}, 0, kInf);
-  assert(!skinVertex(bad_weight, joints, 2, out));
-  assert(!skinVertex(verts[0], nullptr, 2, out));
-  assert(!skinVertex(verts[0], joints, 0, out));
-  assert(validateSkinnedMesh(verts, 2, kMaxSkinJoints + 1) ==
+  GV_CHECK(!skinVertex(bad_weight, joints, 2, out));
+  GV_CHECK(!skinVertex(verts[0], nullptr, 2, out));
+  GV_CHECK(!skinVertex(verts[0], joints, 0, out));
+  GV_CHECK(validateSkinnedMesh(verts, 2, kMaxSkinJoints + 1) ==
          GpuStatus::InvalidArgument);
 }
 
 static void testSkinningShaderAndCaps() {
-  assert(sizeof(SkinnedVertex) == 56);
-  assert(kSkinnedVertexLayout.size() == 6);
+  GV_CHECK(sizeof(SkinnedVertex) == 56);
+  GV_CHECK(kSkinnedVertexLayout.size() == 6);
   for (const auto& attr : kSkinnedVertexLayout) {
-    assert(std::strstr(kSkinningVertexShader, attr.name) != nullptr);
+    GV_CHECK(std::strstr(kSkinningVertexShader, attr.name) != nullptr);
     std::string loc =
         "layout(location = " + std::to_string(attr.location) + ")";
-    assert(std::strstr(kSkinningVertexShader, loc.c_str()) != nullptr);
+    GV_CHECK(std::strstr(kSkinningVertexShader, loc.c_str()) != nullptr);
   }
   // Shader joint array size must equal the CPU cap.
   std::string array_decl =
       "u_joint_matrices[" + std::to_string(kMaxSkinJoints) + "]";
-  assert(std::strstr(kSkinningVertexShader, array_decl.c_str()) != nullptr);
-  assert(std::strstr(kSkinningVertexShader, "uvec4 a_joints") != nullptr);
-  assert(gpu::validateShaderSource(kSkinningVertexShader,
+  GV_CHECK(std::strstr(kSkinningVertexShader, array_decl.c_str()) != nullptr);
+  GV_CHECK(std::strstr(kSkinningVertexShader, "uvec4 a_joints") != nullptr);
+  GV_CHECK(gpu::validateShaderSource(kSkinningVertexShader,
                                    gpu::kMaxShaderBytes));
   // Varyings match the existing fragment shader.
   for (const char* varying : {"v_uv", "v_color", "v_light"}) {
-    assert(std::strstr(kSkinningVertexShader, varying) != nullptr);
-    assert(std::strstr(gpu::kFragmentShader, varying) != nullptr);
+    GV_CHECK(std::strstr(kSkinningVertexShader, varying) != nullptr);
+    GV_CHECK(std::strstr(gpu::kFragmentShader, varying) != nullptr);
   }
   // Caps: ES 3.0 minimums (16 attribs, 224 uniform vectors) pass.
   std::vector<std::string> reasons;
   SkinningCaps es3_min{16, 224};
-  assert(validateSkinningCaps(es3_min, &reasons) == GpuStatus::Ok);
-  assert(reasons.empty());
-  assert(kRequiredVertexUniformVectors <= 224);
+  GV_CHECK(validateSkinningCaps(es3_min, &reasons) == GpuStatus::Ok);
+  GV_CHECK(reasons.empty());
+  GV_CHECK(kRequiredVertexUniformVectors <= 224);
   SkinningCaps low_uniforms{16, 128};
-  assert(validateSkinningCaps(low_uniforms, &reasons) ==
+  GV_CHECK(validateSkinningCaps(low_uniforms, &reasons) ==
          GpuStatus::CapsTooLow);
-  assert(!reasons.empty());
+  GV_CHECK(!reasons.empty());
   SkinningCaps low_attribs{4, 224};  // unskinned layout only
-  assert(validateSkinningCaps(low_attribs, nullptr) ==
+  GV_CHECK(validateSkinningCaps(low_attribs, nullptr) ==
          GpuStatus::CapsTooLow);
   SkinningCaps zero{};
-  assert(validateSkinningCaps(zero, nullptr) == GpuStatus::CapsTooLow);
+  GV_CHECK(validateSkinningCaps(zero, nullptr) == GpuStatus::CapsTooLow);
   // GpuCaps overload: attribs checked on top of base requirements.
   gpu::GpuCaps caps{3, 0, 4096, 4096, 16, 32, 4};
-  assert(validateSkinningCaps(caps, nullptr) == GpuStatus::Ok);
+  GV_CHECK(validateSkinningCaps(caps, nullptr) == GpuStatus::Ok);
   caps.max_vertex_attribs = 4;
-  assert(validateSkinningCaps(caps, nullptr) == GpuStatus::CapsTooLow);
+  GV_CHECK(validateSkinningCaps(caps, nullptr) == GpuStatus::CapsTooLow);
 }
 
 int main() {
-  testWasmArithmeticAndControl();
-  testWasmCallGlobalMemory();
-  testWasmTrapsAndFuel();
-  testWasmHostImports();
-  testWasmRejected();
-  testSkinningMatrices();
-  testSkinningCpuReference();
-  testSkinningShaderAndCaps();
+  try {
+    testWasmArithmeticAndControl();
+    testWasmCallGlobalMemory();
+    testWasmTrapsAndFuel();
+    testWasmHostImports();
+    testWasmRejected();
+    testSkinningMatrices();
+    testSkinningCpuReference();
+    testSkinningShaderAndCaps();
+  } catch (...) {
+    return 1;
+  }
   return 0;
 }

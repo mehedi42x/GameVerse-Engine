@@ -70,7 +70,7 @@ class Package {
   bool verifyAllCrc() const;
 
  private:
-  friend Result<Package> loadPackage(std::vector<std::byte>, PackageLimits, bool);
+  friend Result<Package> loadPackage(std::vector<std::byte>, const PackageLimits&, bool);
   std::vector<std::byte> bytes_;  // owned; entry spans view into this
   std::vector<PackageEntry> entries_;
 };
@@ -78,15 +78,15 @@ class Package {
 // Takes ownership of the bytes (entry views stay valid for the Package's
 // lifetime). verifyCrc=true (default) rejects any entry whose CRC mismatches.
 Result<Package> loadPackage(std::vector<std::byte> bytes,
-                            PackageLimits limits = {}, bool verifyCrc = true);
+                            const PackageLimits& limits = {}, bool verifyCrc = true);
 Result<Package> loadPackage(std::span<const std::byte> bytes,
-                            PackageLimits limits = {}, bool verifyCrc = true);
+                            const PackageLimits& limits = {}, bool verifyCrc = true);
 
 class PackageWriter {
  public:
   Status add(std::string name, EntryKind kind, std::span<const std::byte> data);
   // Deterministic: entries are sorted by name, blobs 8-byte aligned.
-  Result<std::vector<std::byte>> build(PackageLimits limits = {}) const;
+  Result<std::vector<std::byte>> build(const PackageLimits& limits = {}) const;
   std::size_t entryCount() const { return items_.size(); }
 
  private:

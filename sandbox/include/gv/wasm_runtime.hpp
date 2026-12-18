@@ -413,7 +413,7 @@ struct ModuleManifest {
 inline Validation validateModuleBytes(const std::uint8_t* data,
                                       std::size_t size,
                                       const ModuleManifest& manifest,
-                                      Limits limits_in = {},
+                                      const Limits& limits_in = {},
                                       ParsedModule* parsed_out = nullptr) {
   const Limits lim = clampLimits(limits_in);
   Validation v;

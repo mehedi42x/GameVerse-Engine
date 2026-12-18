@@ -49,6 +49,7 @@ class Track {
     if (time >= keys_.back().time) return keys_.back().value;
     std::size_t hi = 1;
     while (hi < keys_.size() && keys_[hi].time < time) ++hi;
+    if (hi >= keys_.size()) return keys_.back().value;
     const auto& a = keys_[hi - 1];
     const auto& b = keys_[hi];
     if (interp_ == Interpolation::Step || b.time <= a.time) return a.value;

@@ -129,7 +129,7 @@ class MultiplayerClient {
     std::uint32_t maxReconnectAttempts = 5;
   };
   MultiplayerClient() = default;
-  explicit MultiplayerClient(Config config) : config_(config) {}
+  explicit MultiplayerClient(const Config& config) : config_(config) {}
 
   SessionState state() const { return state_; }
   PeerId localPeer() const { return localPeer_; }

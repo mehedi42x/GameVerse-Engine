@@ -279,21 +279,58 @@ inline TextureImage fallbackCharacterAtlas() {
 // ------------------------------------------------------------------
 // Scene mesh: merged boxes, batched by texture key.
 // ------------------------------------------------------------------
+// Packed 28-byte vertex (was 48): pos float3, normal int8x4 SNORM,
+// uv float2, colour uint8x4 UNORM. Vertex fetch bandwidth on the
+// Mali-G52 was a real frame cost at 100k+ tris; the shader inputs
+// (vec3/vec3/vec2/vec4) are unchanged, only attribute formats.
 struct SceneVertex {
   float pos[3];
-  float normal[3];
+  std::int8_t normal[4];   // xyz SNORM, w pad
   float uv[2];
-  float color[4];  // declared colour, linear-ish tint (sRGB/255)
+  std::uint8_t color[4];   // declared colour RGBA8
+  void setNormal(float x, float y, float z) {
+    auto q = [](float v) {
+      float c = v < -1.f ? -1.f : v > 1.f ? 1.f : v;
+      return std::int8_t(c * 127.f);
+    };
+    normal[0] = q(x); normal[1] = q(y); normal[2] = q(z); normal[3] = 0;
+  }
+  void setColor(std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                std::uint8_t a) {
+    color[0] = r; color[1] = g; color[2] = b; color[3] = a;
+  }
 };
-static_assert(sizeof(SceneVertex) == 48, "scene vertex layout");
+static_assert(sizeof(SceneVertex) == 28, "scene vertex layout");
 struct SceneBatch {
   std::string textureKey;
+  // Stable small id assigned once at mesh build (sorted by key).
+  // The frame loop groups by this integer -- no per-frame string
+  // compares or sorting (big-engine draw-list practice).
+  std::uint32_t textureId = 0;
   std::uint32_t firstIndex = 0, indexCount = 0;
+};
+// One instanced plain box: 40 B vs 24 merged vertices (672 B).
+struct BoxInstance {
+  float center[3];
+  float size[3];
+  float rot[2];  // cos, sin of rotY
+  std::uint8_t color[4];
+  std::uint8_t pad[4];
+};
+static_assert(sizeof(BoxInstance) == 40, "box instance layout");
+struct InstanceBatch {
+  std::string textureKey;
+  std::uint32_t textureId = 0;
+  std::uint32_t firstInstance = 0, instanceCount = 0;
 };
 struct SceneMesh {
   std::vector<SceneVertex> vertices;
   std::vector<std::uint32_t> indices;
   std::vector<SceneBatch> batches;  // one draw per texture key
+  // Plain declared boxes are instanced (one template draw per
+  // texture/cell); composites and curved primitives stay merged.
+  std::vector<BoxInstance> instances;
+  std::vector<InstanceBatch> instanceBatches;
   // Spatial cells (32 m grid): same merged geometry, grouped so the
   // renderer frustum-culls whole off-screen cells instead of drawing
   // the entire loaded area every frame (quality unchanged: every
@@ -301,10 +338,11 @@ struct SceneMesh {
   struct Cell {
     float min[3], max[3];
     std::vector<SceneBatch> batches;
+    std::vector<InstanceBatch> instanceBatches;
   };
   std::vector<Cell> cells;
   std::size_t boxes = 0;
-  bool empty() const { return indices.empty(); }
+  bool empty() const { return indices.empty() && instances.empty(); }
 };
 // Frustum planes from a view-projection matrix (Vulkan clip z in
 // [0,w]). Plane: ax+by+cz+d >= 0 is inside.
@@ -400,11 +438,9 @@ struct Emitter {
     sv.pos[0] = center.x + x * cr + z * sr;
     sv.pos[1] = center.y + y;
     sv.pos[2] = center.z - x * sr + z * cr;
-    sv.normal[0] = nx * cr + nz * sr; sv.normal[1] = ny;
-    sv.normal[2] = -nx * sr + nz * cr;
+    sv.setNormal(nx * cr + nz * sr, ny, -nx * sr + nz * cr);
     sv.uv[0] = u; sv.uv[1] = v;
-    sv.color[0] = c.r / 255.f; sv.color[1] = c.g / 255.f;
-    sv.color[2] = c.b / 255.f; sv.color[3] = c.a / 255.f;
+    sv.setColor(c.r, c.g, c.b, c.a);
     mesh.vertices.push_back(sv);
   }
   std::vector<std::uint32_t>* triCache = nullptr;
@@ -578,6 +614,7 @@ inline SceneMesh buildSceneMesh(std::span<const RenderBox> boxes,
   // 32 m spatial cells for frustum culling (see SceneMesh::Cell).
   struct CellBuild {
     std::map<std::string, std::vector<std::uint32_t>> batchIdx;
+    std::map<std::string, std::vector<BoxInstance>> instIdx;
     float min[3] = {1e30f,1e30f,1e30f}, max[3] = {-1e30f,-1e30f,-1e30f};
   };
   std::map<std::int64_t, CellBuild> cellBuild;
@@ -638,7 +675,23 @@ inline SceneMesh buildSceneMesh(std::span<const RenderBox> boxes,
     } else if (o.type == "cylinder") {
       e.cyl(0,0,0,sx/2,sz/2,sy,o.color,12);
     } else {
-      e.box(0,0,0,sx,sy,sz,o.color);
+      // Plain box: instanced. AABB from rotated half extents.
+      BoxInstance inst{};
+      inst.center[0] = o.center.x; inst.center[1] = o.center.y;
+      inst.center[2] = o.center.z;
+      inst.size[0] = sx; inst.size[1] = sy; inst.size[2] = sz;
+      inst.rot[0] = e.cr; inst.rot[1] = e.sr;
+      inst.color[0] = o.color.r; inst.color[1] = o.color.g;
+      inst.color[2] = o.color.b; inst.color[3] = o.color.a;
+      cell.instIdx[e.tex].push_back(inst);
+      float hx = (std::fabs(e.cr) * sx + std::fabs(e.sr) * sz) / 2;
+      float hz = (std::fabs(e.sr) * sx + std::fabs(e.cr) * sz) / 2;
+      cell.min[0] = std::min(cell.min[0], o.center.x - hx);
+      cell.max[0] = std::max(cell.max[0], o.center.x + hx);
+      cell.min[1] = std::min(cell.min[1], o.center.y - sy / 2);
+      cell.max[1] = std::max(cell.max[1], o.center.y + sy / 2);
+      cell.min[2] = std::min(cell.min[2], o.center.z - hz);
+      cell.max[2] = std::max(cell.max[2], o.center.z + hz);
     }
   }
   for (auto& [cellKey, cell] : cellBuild) {
@@ -654,7 +707,53 @@ inline SceneMesh buildSceneMesh(std::span<const RenderBox> boxes,
       out.batches.push_back(batch);
       mesh.batches.push_back(std::move(batch));
     }
-    if (!out.batches.empty()) mesh.cells.push_back(std::move(out));
+    for (auto& [key, insts] : cell.instIdx) {
+      if (insts.empty()) continue;
+      InstanceBatch batch;
+      batch.textureKey = key;
+      batch.firstInstance = std::uint32_t(mesh.instances.size());
+      batch.instanceCount = std::uint32_t(insts.size());
+      mesh.instances.insert(mesh.instances.end(), insts.begin(),
+                            insts.end());
+      out.instanceBatches.push_back(batch);
+      mesh.instanceBatches.push_back(std::move(batch));
+    }
+    if (!out.batches.empty() || !out.instanceBatches.empty())
+      mesh.cells.push_back(std::move(out));
+  }
+  // Assign texture ids once and pre-sort every cell's batches by
+  // id, so the renderer only walks visible cells in order and
+  // groups consecutive ids into one bind + indirect draw.
+  {
+    std::map<std::string, std::uint32_t> ids;
+    for (auto& b : mesh.batches)
+      if (!ids.count(b.textureKey))
+        ids[b.textureKey] = std::uint32_t(ids.size());
+    for (auto& b : mesh.instanceBatches)
+      if (!ids.count(b.textureKey))
+        ids[b.textureKey] = std::uint32_t(ids.size());
+    for (auto& b : mesh.batches) b.textureId = ids[b.textureKey];
+    for (auto& b : mesh.instanceBatches) b.textureId = ids[b.textureKey];
+    for (auto& cell : mesh.cells) {
+      for (auto& b : cell.batches) b.textureId = ids[b.textureKey];
+      for (auto& b : cell.instanceBatches) b.textureId = ids[b.textureKey];
+      std::sort(cell.batches.begin(), cell.batches.end(),
+                [](const SceneBatch& a, const SceneBatch& b) {
+                  return a.textureId < b.textureId;
+                });
+      std::sort(cell.instanceBatches.begin(), cell.instanceBatches.end(),
+                [](const InstanceBatch& a, const InstanceBatch& b) {
+                  return a.textureId < b.textureId;
+                });
+    }
+    std::sort(mesh.batches.begin(), mesh.batches.end(),
+              [](const SceneBatch& a, const SceneBatch& b) {
+                return a.textureId < b.textureId;
+              });
+    std::sort(mesh.instanceBatches.begin(), mesh.instanceBatches.end(),
+              [](const InstanceBatch& a, const InstanceBatch& b) {
+                return a.textureId < b.textureId;
+              });
   }
   return mesh;
 }
@@ -778,17 +877,19 @@ inline bool cpuSkin(const CharacterMesh& mesh,
       std::memcpy(n, v.normal, sizeof(n));
     }
     SceneVertex& o = out[i];
+    float on[3];
     for (int r = 0; r < 3; r++) {
       o.pos[r] = model.at(r, 0) * p[0] + model.at(r, 1) * p[1] +
                  model.at(r, 2) * p[2] + model.at(r, 3);
-      o.normal[r] = model.at(r, 0) * n[0] + model.at(r, 1) * n[1] +
-                    model.at(r, 2) * n[2];
+      on[r] = model.at(r, 0) * n[0] + model.at(r, 1) * n[1] +
+              model.at(r, 2) * n[2];
     }
-    float nl = std::hypot(o.normal[0], o.normal[1], o.normal[2]);
+    float nl = std::hypot(on[0], on[1], on[2]);
     if (nl > 0)
-      for (float& c : o.normal) c /= nl;
+      for (float& c : on) c /= nl;
+    o.setNormal(on[0], on[1], on[2]);
     o.uv[0] = v.uv[0]; o.uv[1] = v.uv[1];
-    o.color[0] = o.color[1] = o.color[2] = o.color[3] = 1.f;
+    o.setColor(255, 255, 255, 255);
     if (!std::isfinite(o.pos[0] + o.pos[1] + o.pos[2])) return false;
   }
   return true;
@@ -802,14 +903,26 @@ inline bool cpuSkinAppend(const CharacterMesh& mesh,
                           const std::vector<std::array<float, 16>>& bones,
                           const Mat4& model,
                           std::vector<SceneVertex>& outVertices,
-                          std::vector<std::uint32_t>& outIndices) {
-  std::vector<SceneVertex> skinned;
-  if (!cpuSkin(mesh, bones, model, skinned)) return false;
+                          std::vector<std::uint32_t>& outIndices,
+                          std::vector<SceneVertex>& scratch) {
+  // Caller-owned scratch: capacity is retained across frames, so
+  // remote-player skinning performs no per-frame allocation.
+  if (!cpuSkin(mesh, bones, model, scratch)) return false;
+  const std::vector<SceneVertex>& skinned = scratch;
   const std::uint32_t base = std::uint32_t(outVertices.size());
   outVertices.insert(outVertices.end(), skinned.begin(), skinned.end());
   outIndices.reserve(outIndices.size() + mesh.indices.size());
   for (std::uint32_t index : mesh.indices) outIndices.push_back(base + index);
   return true;
+}
+inline bool cpuSkinAppend(const CharacterMesh& mesh,
+                          const std::vector<std::array<float, 16>>& bones,
+                          const Mat4& model,
+                          std::vector<SceneVertex>& outVertices,
+                          std::vector<std::uint32_t>& outIndices) {
+  std::vector<SceneVertex> scratch;
+  return cpuSkinAppend(mesh, bones, model, outVertices, outIndices,
+                       scratch);
 }
 
 // Character world transform: .gvchar model faces +X (same data as

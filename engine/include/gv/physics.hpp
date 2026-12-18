@@ -39,16 +39,25 @@ class CharacterController {
  public:
   static constexpr float WALK = 4.2f, SPRINT = 6.f, GRAVITY = 18.f, JUMP = 6.57f;
   static constexpr int kMaxSubsteps = 32;
+  // groundY is the implicit floor plane (default 0 for flat worlds).
+  // Scenes with a void pass a plane below voidY so falling out is a
+  // respawn, never an invisible floor catch.
   static void step(Character& c, Vec3 wish, bool sprint, bool jump, float dt,
-                   const std::vector<AABB>& solids) {
+                   const std::vector<AABB>& solids, float groundY = 0.f,
+                   float walk = WALK, float sprintSpeed = SPRINT) {
     dt = bounds::sanitizeDt(dt);
     if (dt <= 0.f) return;
     c.pos = c.pos.sanitized(bounds::kMaxCoord);
     c.half = bounds::clampFinite(c.half, 0.05f, 2.f, 0.35f);
     c.height = bounds::clampFinite(c.height, 0.1f, 5.f, 1.8f);
     wish.y = 0;
-    float sp = sprint ? SPRINT : WALK;
-    Vec3 v = wish.sanitized(1.f).normalized() * sp;
+    float sp = sprint ? bounds::clampFinite(sprintSpeed,0.5f,20.f,SPRINT)
+                      : bounds::clampFinite(walk,0.5f,12.f,WALK);
+    // Analog magnitude is preserved (partial joystick = partial speed,
+    // capped at full): direction normalized, magnitude clamped 0..1.
+    Vec3 w = wish.sanitized(1.f);
+    float mag = std::min(w.length(), 1.f);
+    Vec3 v = w.normalized() * (sp * mag);
     c.vel.x = v.x;
     c.vel.z = v.z;
     c.vel.y = bounds::clampFinite(c.vel.y, -bounds::kMaxFallSpeed,
@@ -93,8 +102,10 @@ class CharacterController {
       }
     }
     c.pos = c.pos.sanitized(bounds::kMaxCoord);
-    if (c.pos.y <= 0) {
-      c.pos.y = 0;
+    float floorY = bounds::clampFinite(groundY, -bounds::kMaxCoord,
+                                       bounds::kMaxCoord, 0.f);
+    if (c.pos.y <= floorY) {
+      c.pos.y = floorY;
       if (c.vel.y < 0) c.vel.y = 0;
       c.grounded = true;
     }

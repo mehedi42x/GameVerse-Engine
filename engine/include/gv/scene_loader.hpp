@@ -7,11 +7,26 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <map>
 #include <vector>
 namespace gv {
 // One scene-v4 box. Platforms declare w/d/h, objects declare sx/sy/sz;
 // both land in `size`. Colour/texture/rotY are render declarations only
 // (the app stays genre-blind: `type`/`texture` are opaque strings).
+// One declarative composite part (game-declared design). Coordinates
+// and sizes are fractions of the owning object's size. shape is a
+// generic primitive: box/sphere/cone/cylinder/segment. color may be
+// a hex value or an instance placeholder ($color/$paint/$accent/
+// $color2/$goodsN) resolved by the renderer. The app knows no
+// game-specific design: any developer-declared composite renders.
+struct ScenePart {
+  std::string shape = "box";
+  Vec3 pos{0,0,0}, size{1,1,1}, end{0,0,0};
+  float r = 0, pitch = 0, shade = 1;
+  int seg = 0;
+  std::string color = "$color";
+  std::string texture = "none";
+};
 struct SceneObject {
   Vec3 pos, size{1, 1, 1};
   std::string type;
@@ -26,6 +41,8 @@ struct SceneObject {
   bool hasPaint=false, hasAccent=false, hasColor2=false;
   std::string sign;
   std::vector<Color> goods;
+  std::string composite;              // scene.composites id, if any
+  std::vector<ScenePart> parts;       // resolved composite/direct parts
 };
 struct LoadedScene {
   std::string name;
@@ -37,6 +54,7 @@ struct LoadedScene {
   // World bounds (XZ); hasBounds=false when the scene declares none.
   bool hasBounds = false;
   float minX = 0, maxX = 0, minZ = 0, maxZ = 0;
+  std::map<std::string, std::vector<ScenePart>> composites;
   Color sky{0x87, 0xCE, 0xEB, 255};
   float fog = 0;  // declared fog distance, 0 = none declared
   bool ok = false;
@@ -155,7 +173,7 @@ class SceneLoader {
     return true;
   }
   // Brace-matched object text starting at s[at]=='{', or empty.
-  static std::string_view objectAt(const std::string& s, size_t at) {
+  static std::string_view objectAt(std::string_view s, size_t at) {
     if (at >= s.size() || s[at] != '{') return {};
     int depth = 0;
     bool inStr = false;
@@ -169,7 +187,7 @@ class SceneLoader {
       if (c == '"') inStr = true;
       else if (c == '{') depth++;
       else if (c == '}' && --depth == 0)
-        return std::string_view(s).substr(at, i - at + 1);
+        return s.substr(at, i - at + 1);
     }
     return {};
   }
@@ -205,7 +223,7 @@ class SceneLoader {
       else if (c == '{' && depth == 1) {
         std::string_view o = objectAt(s, i);
         if (o.empty()) break;  // unterminated: stop, never rescan
-        if (o.size() <= 16384 && out.size() < bounds::kMaxSceneArrayItems) {
+        if (o.size() <= 65536 && out.size() < bounds::kMaxSceneArrayItems) {
           SceneObject so;
           so.pos = {coord(o, "x", 0), coord(o, "y", 0), coord(o, "z", 0)};
           // Objects: sx/sy/sz. Platforms: w/h/d (width/height/depth).
@@ -223,6 +241,8 @@ class SceneLoader {
           if (topString(o, "accent", hex, 16)) so.hasAccent = parseHexColor(hex, so.accent);
           if (topString(o, "color2", hex, 16)) so.hasColor2 = parseHexColor(hex, so.color2);
           topString(o, "sign", so.sign, 48);
+          topString(o, "composite", so.composite, 64);
+          so.parts = parseParts(o);
           { size_t g = topField(o, "goods");
             if (g != std::string_view::npos) {
               size_t e = o.find(']', g);
@@ -238,6 +258,65 @@ class SceneLoader {
         if (out.size() >= bounds::kMaxSceneArrayItems) break;
       }
       i++;
+    }
+    return out;
+  }
+
+  static std::vector<ScenePart> parseParts(std::string_view holder) {
+    std::vector<ScenePart> out;
+    size_t at = topField(holder, "parts");
+    if (at == std::string_view::npos) return out;
+    size_t b = holder.find('[', at);
+    if (b == std::string::npos) return out;
+    size_t i = b; int depth = 0; bool inStr = false;
+    while (i < holder.size()) {
+      char c = holder[i];
+      if (inStr) { if (c=='\\') i++; else if (c=='"') inStr=false; i++; continue; }
+      if (c=='"') inStr=true;
+      else if (c=='[') depth++;
+      else if (c==']' && --depth==0) break;
+      else if (c=='{' && depth==1) {
+        std::string_view o = objectAt(holder, i);
+        if (o.empty()) break;
+        if (out.size() < 256) {
+          ScenePart part;
+          topString(o, "shape", part.shape, 16);
+          auto num=[&](const char* k, float fb){ float v; return topNum(o,k,v)?bounds::clampFinite(v,-100.f,100.f,fb):fb; };
+          part.pos={num("x",0),num("y",0),num("z",0)};
+          part.size={num("sx",1),num("sy",1),num("sz",1)};
+          part.end={num("x2",0),num("y2",0),num("z2",0)};
+          part.r=num("r",0); part.pitch=num("pitch",0);
+          part.shade=bounds::clampFinite(num("shade",1),0.f,4.f,1.f);
+          part.seg=int(bounds::clampFinite(num("seg",0),0.f,32.f,0.f));
+          topString(o, "color", part.color, 16);
+          topString(o, "texture", part.texture, 32);
+          out.push_back(std::move(part));
+        }
+        i += o.size()-1;
+      }
+      i++;
+    }
+    return out;
+  }
+  static std::map<std::string, std::vector<ScenePart>> parseComposites(
+      const std::string& json) {
+    std::map<std::string, std::vector<ScenePart>> out;
+    std::string_view root = rootObject(json, "composites");
+    if (root.empty()) return out;
+    size_t i = 1;
+    while (i < root.size() && out.size() < 128) {
+      size_t q1 = root.find('"', i);
+      if (q1 == std::string_view::npos) break;
+      size_t q2 = root.find('"', q1+1);
+      if (q2 == std::string_view::npos) break;
+      std::string key(root.substr(q1+1, q2-q1-1));
+      size_t brace = root.find('{', q2);
+      if (brace == std::string_view::npos) break;
+      std::string_view body = objectAt(root, brace);
+      if (body.empty()) break;
+      if (!key.empty() && key.size() <= 64)
+        out[key] = parseParts(body);
+      i = brace + body.size();
     }
     return out;
   }
@@ -278,8 +357,14 @@ class SceneLoader {
       if (topNum(sky, "fog", v))
         sc.fog = bounds::clampFinite(v, 0.f, 10000.f, 0.f);
     }
+    sc.composites = parseComposites(json);
     sc.platforms = array(json, "platforms");
     sc.objects = array(json, "objects");
+    for (auto& o : sc.objects)
+      if (o.parts.empty() && !o.composite.empty()) {
+        auto it = sc.composites.find(o.composite);
+        if (it != sc.composites.end()) o.parts = it->second;
+      }
     for (const auto& cp : array(json, "checkpoints"))
       sc.checkpoints.push_back(cp.pos);
     sc.ok = true;

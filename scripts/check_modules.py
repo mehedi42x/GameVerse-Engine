@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Enforce: modules.json versions == CMake GV_MODULE_VERSION declarations,
-every runtime module has an independent target, semver shape, deps exist."""
+every runtime module has an independent target, semver shape, deps exist.
+
+Repo-specific superset of the canonical generic checker in
+GameVerse-Tools/tools/check_modules.py (CMake/header checks are
+Engine-only); keep the shared rules in sync with the canonical copy.
+"""
 import json, re, sys, pathlib
 root = pathlib.Path(__file__).resolve().parent.parent
 manifest = json.loads((root / "modules.json").read_text())

@@ -897,6 +897,64 @@ class GameSession {
     return out;
   }
 
+  // Resident draw list: load as much of the map as the device
+  // memory budget allows, ONCE. No streaming churn: the caller
+  // builds this mesh a single time and keeps it in RAM/GPU; it is
+  // only rebuilt if the map did not fit and the player leaves the
+  // resident area. Nearest objects first, full detail always --
+  // the budget only decides how much map is resident, never
+  // quality. Estimate is conservative (4 KiB per composite part:
+  // packed vertices + indices + batch overhead).
+  DrawList drawListResident(std::size_t budgetBytes) const {
+    DrawList out;
+    if (!started_) return out;
+    std::vector<DrawBoxItem> all;
+    auto add = [&](const SceneObject& o, bool platform) {
+      out.totalBoxes++;
+      DrawBoxItem item{o.pos, o.size, o.color, o.rotY, platform, o.texture};
+      item.type=o.type; item.paint=o.paint; item.accent=o.accent;
+      item.color2=o.color2; item.hasPaint=o.hasPaint;
+      item.hasAccent=o.hasAccent; item.hasColor2=o.hasColor2;
+      item.sign=o.sign; item.goods=o.goods; item.parts=o.parts;
+      all.push_back(std::move(item));
+    };
+    for (const auto& pl : package_.scene.platforms) add(pl, true);
+    for (const auto& o : package_.scene.objects) add(o, false);
+    std::sort(all.begin(), all.end(),
+              [&](const DrawBoxItem& a, const DrawBoxItem& b) {
+                auto d2 = [&](const DrawBoxItem& i) {
+                  float dx = i.center.x - character_.pos.x;
+                  float dz = i.center.z - character_.pos.z;
+                  return dx * dx + dz * dz;
+                };
+                return d2(a) < d2(b);
+              });
+    std::size_t used = 0;
+    for (auto& item : all) {
+      std::size_t est = (item.parts.empty() ? 1 : item.parts.size()) * 4096;
+      if (!out.boxes.empty() && used + est > budgetBytes) {
+        out.culledByArea++;
+        continue;
+      }
+      used += est;
+      out.boxes.push_back(std::move(item));
+    }
+    return out;
+  }
+  // Farthest scene object from spawn: far-plane sizing so the
+  // whole resident map can render.
+  float sceneExtentRadius() const {
+    float r = quality_.loadRadius();
+    auto consider = [&](const SceneObject& o) {
+      float d = std::hypot(o.pos.x - package_.scene.spawn.x,
+                           o.pos.z - package_.scene.spawn.z);
+      r = std::max(r, d + 0.5f * std::hypot(o.size.x, o.size.z));
+    };
+    for (const auto& pl : package_.scene.platforms) consider(pl);
+    for (const auto& o : package_.scene.objects) consider(o);
+    return r;
+  }
+
   // Generic HUD value resolution. `vars` is supplied by the runtime
   // kernel (declared game state); player.* comes from this session.
   // Unknown paths resolve to 0 -- never invented game meaning.
